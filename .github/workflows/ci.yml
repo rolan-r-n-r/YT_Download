@@ -66,12 +66,26 @@ jobs:
         shell: bash
         run: mkdir -p dist
 
+      - name: Configure Cargo lock flag
+        id: cargo_flags
+        shell: bash
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          # release-please bumps Cargo.toml in its PR while Cargo.lock is synced
+          # by sync-lockfile on merge; enforce --locked everywhere else.
+          if [[ "$HEAD_REF" == release-please--* ]]; then
+            echo "lock_flag=" >> "$GITHUB_OUTPUT"
+          else
+            echo "lock_flag=--locked" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Format check
         if: matrix.os == 'windows-latest'
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 
       - name: Clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets ${{ steps.cargo_flags.outputs.lock_flag }} -- -D warnings
 
       - name: Test
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+        run: cargo test --manifest-path src-tauri/Cargo.toml ${{ steps.cargo_flags.outputs.lock_flag }}
