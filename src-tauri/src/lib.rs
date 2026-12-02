@@ -18,22 +18,25 @@ pub struct AppState {
 pub fn run() {
     env_logger::init();
 
-    let db = Arc::new(Mutex::new(
-        Database::new().expect("Failed to initialize database"),
-    ));
+    let db = match Database::new() {
+        Ok(db) => Arc::new(Mutex::new(db)),
+        Err(e) => {
+            log::error!("Failed to initialize SQLite database: {e}");
+            panic!("Failed to initialize database: {e}");
+        }
+    };
 
-    let download_manager = Arc::new(Mutex::new(DownloadManager::new(db.clone())));
+    let download_manager = Arc::new(Mutex::new(DownloadManager::new()));
 
-    // Handles captured by the setup hook to restore the persisted queue on launch.
+    // Handles captured by the setup and exit hooks.
     let dm_for_setup = download_manager.clone();
     let db_for_setup = db.clone();
+    let dm_for_exit = download_manager.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_shell::init())
         .manage(AppState {
             db: db.clone(),
             download_manager: download_manager.clone(),
@@ -44,9 +47,7 @@ pub fn run() {
             let dm = dm_for_setup.clone();
             let db2 = db_for_setup.clone();
             tauri::async_runtime::spawn(async move {
-                let mut mgr = dm.lock().await;
-                mgr.restore().await;
-                mgr.advance_queue(app_handle, db2, dm.clone());
+                DownloadManager::restore_queue(&dm, &db2, &app_handle).await;
             });
             Ok(())
         })
@@ -60,6 +61,8 @@ pub fn run() {
             commands::download::pause_download,
             commands::download::resume_download,
             commands::download::retry_download,
+            commands::download::remove_job,
+            commands::download::clear_finished,
             commands::download::get_queue,
             // History commands
             commands::history::get_history,
@@ -73,7 +76,6 @@ pub fn run() {
             commands::system::check_binaries,
             commands::system::select_folder,
             commands::system::select_cookie_file,
-            commands::system::get_default_download_dir,
             // Setup commands
             commands::setup::check_setup,
             commands::setup::download_ytdlp,
@@ -84,6 +86,11 @@ pub fn run() {
             commands::updater::open_release_page,
             commands::updater::update_ytdlp,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(move |_app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                tauri::async_runtime::block_on(DownloadManager::shutdown_all(dm_for_exit.clone()));
+            }
+        });
 }

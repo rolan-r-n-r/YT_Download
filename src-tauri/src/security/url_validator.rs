@@ -59,17 +59,17 @@ pub fn validate_url(url: &str) -> Result<String> {
         return Err(anyhow!("URL contains invalid characters"));
     }
 
-    // Require http or https scheme
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        return Err(anyhow!("URL must start with http:// or https://"));
+    // Require https scheme
+    if !trimmed.starts_with("https://") {
+        return Err(anyhow!("URL must start with https://"));
     }
 
     // Parse and validate
     let parsed = Url::parse(trimmed).map_err(|_| anyhow!("Invalid URL format"))?;
 
     // Require https in production
-    if parsed.scheme() != "https" && parsed.scheme() != "http" {
-        return Err(anyhow!("Only HTTP/HTTPS URLs are supported"));
+    if parsed.scheme() != "https" {
+        return Err(anyhow!("Only HTTPS URLs are supported"));
     }
 
     // Validate hostname
@@ -103,5 +103,56 @@ pub fn sanitize_for_logging(url: &str) -> String {
         }
     } else {
         "[invalid url]".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_https_supported_urls_and_preserves_ampersand() {
+        let u = validate_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123").unwrap();
+        assert_eq!(u, "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123");
+        assert!(validate_url("https://youtu.be/dQw4w9WgXcQ").is_ok());
+        assert!(validate_url("https://x.com/user/status/123").is_ok());
+    }
+
+    #[test]
+    fn rejects_http_and_non_https_schemes() {
+        assert!(validate_url("http://www.youtube.com/watch?v=dQw4w9WgXcQ").is_err());
+        assert!(validate_url("ftp://youtube.com/video").is_err());
+        assert!(validate_url("file:///C:/video.mp4").is_err());
+    }
+
+    #[test]
+    fn rejects_disallowed_domains_and_shell_metachars() {
+        assert!(validate_url("https://evil.example.com/watch?v=1").is_err());
+        assert!(validate_url("https://youtube.com.evil.com/watch?v=1").is_err());
+        assert!(validate_url("https://youtube.com/watch?v=1;rm -rf").is_err());
+        assert!(validate_url("https://youtube.com/watch?v=1|cat").is_err());
+    }
+
+    #[test]
+    fn sanitize_for_logging_strips_credentials() {
+        let s = sanitize_for_logging("https://user:secret@youtube.com/watch?v=1");
+        assert!(!s.contains("secret"));
+        assert!(!s.contains("user"));
+    }
+
+    #[test]
+    fn subdomain_and_logging_edge_cases() {
+        // Subdomains of allowed hosts are accepted
+        assert!(validate_url("https://clips.twitch.tv/FunClip").is_ok());
+        // Lookalike domains must be rejected
+        assert!(validate_url("https://notyoutube.com/watch?v=123").is_err());
+        assert!(validate_url("https://youtube.com.evil.example/watch?v=123").is_err());
+        assert!(validate_url("https://").is_err());
+
+        // Very long URLs are truncated safely for logging
+        let long_url = format!("https://www.youtube.com/watch?v={}", "a".repeat(120));
+        let truncated = sanitize_for_logging(&long_url);
+        assert!(truncated.ends_with('…'));
+        assert!(truncated.chars().count() <= 80);
     }
 }
