@@ -5,7 +5,9 @@ use once_cell::sync::Lazy;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "macos"))]
+use std::path::Path;
+use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -314,10 +316,10 @@ async fn download_ffmpeg_inner(app_handle: &AppHandle) -> Result<String, String>
     #[cfg(target_os = "macos")]
     {
         let _ = app_handle;
-        return Err(
+        Err(
             "Automatic ffmpeg download is not supported on macOS. Please install ffmpeg via Homebrew (`brew install ffmpeg`) and restart."
                 .to_string(),
-        );
+        )
     }
 
     #[cfg(not(target_os = "macos"))]

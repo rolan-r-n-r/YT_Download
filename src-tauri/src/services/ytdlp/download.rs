@@ -119,7 +119,7 @@ fn is_inactive_timed_out(elapsed_ms: u64, last_activity_ms: u64, limit_ms: u64) 
 
 /// Build an output path template using `PathBuf::join` so drive roots like `D:\`
 /// remain `D:\template` instead of turning into drive-relative `D:/template`.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 fn join_output_template(output_dir: &str, file_name_template: &str) -> PathBuf {
     PathBuf::from(output_dir).join(file_name_template)
 }
@@ -642,7 +642,10 @@ pub async fn run_download(
     stdout_task.await.ok();
     let stderr_lines = stderr_task.await.unwrap_or_default();
     // Explicitly drop our JobHandle reference now that the child and pipe tasks exited.
+    #[cfg(windows)]
     drop(job_object_handle);
+    #[cfg(not(windows))]
+    let _ = job_object_handle;
 
     // Check the final signal state to determine why the process exited
     let acted = watcher_acted.load(Ordering::Acquire);
