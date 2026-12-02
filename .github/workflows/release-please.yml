@@ -40,7 +40,9 @@ jobs:
       - name: Re-pin Cargo.lock to released version
         working-directory: ./src-tauri
         run: cargo update -p yt-downloader-tauri --precise "${{ needs.release-please.outputs.version }}"
-      - name: Commit Cargo.lock
+      - name: Commit Cargo.lock & move release tag
+        env:
+          TAG: ${{ needs.release-please.outputs.tag_name }}
         run: |
           if git diff --quiet -- src-tauri/Cargo.lock; then
             echo "Cargo.lock already in sync, nothing to commit."
@@ -49,13 +51,16 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add src-tauri/Cargo.lock
-          git commit -m "chore: sync Cargo.lock to ${{ needs.release-please.outputs.tag_name }}"
+          git commit -m "chore: sync Cargo.lock to ${TAG}"
           git push origin main
+          git tag -f "${TAG}"
+          git push origin "refs/tags/${TAG}" --force
 
   # release-please pushes the tag with GITHUB_TOKEN, which does NOT trigger
-  # tag-push workflows. So dispatch the build explicitly here instead.
+  # tag-push workflows. Wait for sync-lockfile before dispatching the release build
+  # so the release tag and main branch both contain the updated Cargo.lock.
   trigger-build:
-    needs: release-please
+    needs: [release-please, sync-lockfile]
     if: needs.release-please.outputs.release_created == 'true'
     runs-on: ubuntu-latest
     permissions:

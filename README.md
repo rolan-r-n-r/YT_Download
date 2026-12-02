@@ -19,7 +19,7 @@
   <img src="https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white" alt="Tauri">
   <img src="https://img.shields.io/badge/Rust-stable-CE422B?logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black" alt="React">
-  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-444" alt="Platform">
+  <img src="https://img.shields.io/badge/platform-Windows%20(macOS%2FLinux%20experimental)-444" alt="Platform">
   <img src="https://img.shields.io/badge/price-free%20forever-2ea44f" alt="Free">
 </p>
 
@@ -58,6 +58,8 @@ Every download has its own knobs — set them per video, right before you hit go
 
 ## 🚀 Get going in a minute
 
+**Platform policy:** Official releases and full testing target **Windows 10/11 (64-bit)**. macOS and Linux are **experimental** source-build targets (`ffmpeg` must be installed separately via Homebrew `brew install ffmpeg` on macOS).
+
 **You'll need** — [Node 18+](https://nodejs.org) and [Rust](https://rustup.rs).
 On Windows, also grab **Visual Studio Build Tools 2022** — just run `setup-prerequisites.bat` and it'll hold your hand through it (~20 min, once, ever).
 
@@ -76,7 +78,7 @@ A window pops up and you're in. `yt-dlp` and `ffmpeg` **download themselves** on
 npm run build
 ```
 
-Your shiny `.exe` lands in `src-tauri/target/release/bundle/nsis/` — double-click and share.
+On Windows, your NSIS installer (`*-setup.exe`) lands in `src-tauri/target/release/bundle/nsis/` — double-click and share. Experimental macOS/Linux bundles can be built from source locally (not published in automated releases).
 
 ## 💡 Good to know
 

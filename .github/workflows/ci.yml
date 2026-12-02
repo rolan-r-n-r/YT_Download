@@ -1,6 +1,7 @@
 name: CI
 
-# Validate every push and PR: frontend lint/typecheck + Rust check.
+# Validate every push and PR: frontend lint/test/build + Rust checks across
+# Windows (primary) and Ubuntu/macOS (compile, clippy & unit tests so Unix cfg stays healthy).
 # Fast feedback — does NOT produce installers (that's release.yml).
 
 on:
@@ -15,7 +16,7 @@ concurrency:
 
 jobs:
   frontend:
-    name: Frontend (lint + typecheck)
+    name: Frontend (lint + test + build)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,12 +32,19 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Test
+        run: npm test
+
       - name: Typecheck + build frontend
         run: npm run vite:build
 
   rust:
-    name: Rust (fmt + clippy + check)
-    runs-on: windows-latest
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -48,11 +56,22 @@ jobs:
         with:
           workspaces: ./src-tauri -> target
 
+      - name: Install Linux system dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Ensure frontendDist directory exists
+        shell: bash
+        run: mkdir -p dist
+
       - name: Format check
+        if: matrix.os == 'windows-latest'
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 
       - name: Clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
 
-      - name: Check
-        run: cargo check --manifest-path src-tauri/Cargo.toml
+      - name: Test
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked

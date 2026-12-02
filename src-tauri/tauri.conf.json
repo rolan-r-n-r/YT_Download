@@ -10,7 +10,7 @@
     "beforeBuildCommand": "npm run vite:build"
   },
   "app": {
-    "withGlobalTauri": true,
+    "withGlobalTauri": false,
     "windows": [
       {
         "title": "YT Downloader",
@@ -26,12 +26,14 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' https: data: blob:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'"
     }
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": [
+      "nsis"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -40,12 +42,11 @@
       "icons/icon.ico"
     ],
     "windows": {
-      "wix": {},
       "nsis": {
         "installerIcon": "icons/icon.ico",
         "headerImage": "icons/128x128.png",
         "sidebarImage": "icons/128x128@2x.png",
-        "installMode": "perMachine",
+        "installMode": "currentUser",
         "languages": [
           "English"
         ],

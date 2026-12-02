@@ -1,7 +1,8 @@
 name: Release
 
-# Push a version tag -> builds the Windows installer + portable exe and
-# publishes a GitHub Release with auto-generated notes + the binaries.
+# Push a version tag -> builds the Windows 10/11 (64-bit) NSIS installer and
+# publishes a GitHub Release with auto-generated notes + the installer binary.
+# (macOS/Linux are experimental source builds in v1.x and are not released here.)
 #
 #   git tag v1.0.0
 #   git push origin v1.0.0
@@ -28,6 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
           fetch-depth: 0 # full history so release notes can diff from last tag
 
       - uses: actions/setup-node@v4
@@ -36,6 +38,8 @@ jobs:
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - uses: swatinem/rust-cache@v2
         with:
@@ -44,16 +48,113 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Lint
+        run: npm run lint
+
+      - name: Frontend test
+        run: npm test
+
+      - name: Typecheck + build frontend
+        run: npm run vite:build
+
+      - name: Rust format check
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust test
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
       - name: Resolve tag
         id: tag
         shell: bash
         run: echo "value=${{ github.event.inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure Windows Authenticode signing
+        id: signing
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+          WINDOWS_SIGN_COMMAND: ${{ secrets.WINDOWS_SIGN_COMMAND }}
+        run: |
+          $hasCert = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE)
+          $hasPass = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PASSWORD)
+          $hasCmd = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_COMMAND)
+
+          if ($hasCert -xor $hasPass) {
+            Write-Error "Both WINDOWS_CERTIFICATE and WINDOWS_CERTIFICATE_PASSWORD secrets must be set together."
+            exit 1
+          }
+
+          $signingConfigPath = Join-Path $env:RUNNER_TEMP "tauri.signing.conf.json"
+          $signingPayload = $null
+
+          if ($hasCmd) {
+            $signingPayload = @{
+              bundle = @{
+                windows = @{
+                  signCommand = $env:WINDOWS_SIGN_COMMAND
+                }
+              }
+            }
+          } elseif ($hasCert -and $hasPass) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+            try {
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+              $securePass = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+              $importedCerts = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation "Cert:\CurrentUser\My" -Password $securePass
+              $signingCert = $importedCerts | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+              if (-not $signingCert) {
+                Write-Error "Imported PFX does not contain a private key suitable for code signing."
+                exit 1
+              }
+            } finally {
+              if (Test-Path $pfxPath) {
+                Remove-Item -Path $pfxPath -Force
+              }
+            }
+
+            $timestampUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_TIMESTAMP_URL)) {
+              "http://timestamp.digicert.com"
+            } else {
+              $env:WINDOWS_TIMESTAMP_URL
+            }
+
+            $signingPayload = @{
+              bundle = @{
+                windows = @{
+                  certificateThumbprint = $signingCert.Thumbprint
+                  digestAlgorithm = "sha256"
+                  timestampUrl = $timestampUrl
+                }
+              }
+            }
+          }
+
+          if ($null -ne $signingPayload) {
+            [IO.File]::WriteAllText(
+              $signingConfigPath,
+              ($signingPayload | ConvertTo-Json -Depth 4),
+              [Text.UTF8Encoding]::new($false)
+            )
+            $configArgPath = $signingConfigPath.Replace('\', '/')
+            "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "tauri_args=--config $configArgPath -- --locked" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            Write-Host "Windows Authenticode signing secrets not configured; proceeding with unsigned build."
+            "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "tauri_args=-- --locked" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
 
       - name: Build + publish release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
+          args: ${{ steps.signing.outputs.tauri_args }}
           tagName: ${{ steps.tag.outputs.value }}
           releaseName: "YT Downloader ${{ steps.tag.outputs.value }}"
           releaseBody: |
@@ -63,10 +164,12 @@ jobs:
 
             ## ⬇️ Download & install
             1. Download **`YT.Downloader_x64-setup.exe`** from **Assets** below.
-            2. Run it. Windows SmartScreen may warn (the build is unsigned) → **More info → Run anyway**.
+            2. Run it (installs per-user into `%LocalAppData%\YT Downloader` — no admin UAC prompt required). ${{ steps.signing.outputs.signed == 'true' && 'Authenticode-signed.' || 'Windows SmartScreen may warn (the build is unsigned) → **More info → Run anyway**.' }}
             3. Launch the app. `yt-dlp` + `ffmpeg` download themselves on first run — nothing else to set up.
 
             > **Requirements:** Windows 10/11 (64-bit). ~10 MB installer; first launch fetches the downloader tools (~50 MB).
+            >
+            > **Upgrading from v1.2.0 or earlier?** Versions up to v1.2.0 installed system-wide in `Program Files`; newer releases install per-user in `%LocalAppData%\YT Downloader`. Uninstall the older entry from **Windows Settings → Apps** if you don't want two entries — your settings, download history, and tools remain intact.
 
             ## ✨ Highlights
             | | |
@@ -84,7 +187,9 @@ jobs:
             - **Long videos pause on a purple bar** — that's ffmpeg merging, not a freeze. Let it finish.
 
             ---
-            <sub>🔒 Open source · built with Tauri 2 + Rust + React. Tip: click **Generate release notes** in the draft to append the full commit changelog.</sub>
-          releaseDraft: true # review notes before publishing; flip to false to auto-publish
+            <sub>🔒 Open source · built with Tauri 2 + Rust + React. Updates open this Releases page directly — in-app `tauri-plugin-updater` stays disabled unless a dedicated signing key is provisioned.</sub>
+          # Publish automatically once all lint/test/build gates above succeed so
+          # check_app_update discovers new releases immediately via /releases/latest.
+          releaseDraft: false
           prerelease: false
           includeUpdaterJson: false
