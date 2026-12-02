@@ -1,3 +1,4 @@
+use crate::database::run_db;
 use crate::security::path_validator::validate_job_id;
 use crate::AppState;
 use serde::{Deserialize, Serialize};
@@ -28,22 +29,24 @@ pub async fn get_history(
     page_size: Option<u32>,
     state: State<'_, AppState>,
 ) -> Result<Vec<HistoryItem>, String> {
-    let db = state.db.lock().await;
-    let items = db
-        .get_history(page.unwrap_or(0), page_size.unwrap_or(50))
-        .map_err(|e| e.to_string())?;
-    Ok(items)
+    let p = page.unwrap_or(0);
+    let ps = page_size.unwrap_or(50);
+    run_db(&state.db, move |db| db.get_history(p, ps))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn delete_history_item(job_id: String, state: State<'_, AppState>) -> Result<(), String> {
     validate_job_id(&job_id).map_err(|e| e.to_string())?;
-    let db = state.db.lock().await;
-    db.delete_history_item(&job_id).map_err(|e| e.to_string())
+    run_db(&state.db, move |db| db.delete_history_item(&job_id))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
-    let db = state.db.lock().await;
-    db.clear_history().map_err(|e| e.to_string())
+    run_db(&state.db, |db| db.clear_history())
+        .await
+        .map_err(|e| e.to_string())
 }
