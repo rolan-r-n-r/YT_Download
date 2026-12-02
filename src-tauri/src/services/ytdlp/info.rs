@@ -1,11 +1,37 @@
 use crate::commands::video::{PlaylistInfo, PlaylistItem, SubtitleTrack, VideoFormat, VideoInfo};
 use crate::security::url_validator::sanitize_for_logging;
-use crate::services::binary_resolver::resolve_ytdlp;
+use crate::services::binary_resolver::{configure_tokio_command, resolve_binary};
 use anyhow::{anyhow, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::Command;
+
+const VIDEO_INFO_TIMEOUT: Duration = Duration::from_secs(45);
+const PLAYLIST_INFO_TIMEOUT: Duration = Duration::from_secs(90);
+
+async fn run_ytdlp_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    configure_tokio_command(&mut cmd);
+
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => Err(anyhow!("Failed to spawn yt-dlp: {}", e)),
+        Err(_) => Err(anyhow!(
+            "yt-dlp timed out after {} seconds",
+            timeout.as_secs()
+        )),
+    }
+}
 
 /// Raw yt-dlp JSON output structure
 #[derive(Debug, Deserialize)]
@@ -22,8 +48,6 @@ struct YtDlpRawInfo {
     automatic_captions: Option<HashMap<String, Vec<YtDlpRawSubtitle>>>,
     // Playlist fields
     entries: Option<Vec<YtDlpRawPlaylistEntry>>,
-    #[allow(dead_code)]
-    playlist_count: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,10 +73,6 @@ struct YtDlpRawSubtitle {
 #[derive(Debug, Deserialize, Clone)]
 struct YtDlpRawThumbnail {
     url: Option<String>,
-    #[allow(dead_code)]
-    height: Option<u32>,
-    #[allow(dead_code)]
-    width: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -70,34 +90,28 @@ struct YtDlpRawPlaylistEntry {
 }
 
 /// Fetches full video information from yt-dlp.
-pub async fn fetch_video_info(url: &str) -> Result<VideoInfo> {
-    let ytdlp = resolve_ytdlp().ok_or_else(|| anyhow!("yt-dlp not found. Please check Settings to configure the path or it will be downloaded automatically."))?;
+pub async fn fetch_video_info(url: &str, ytdlp_override: Option<&str>) -> Result<VideoInfo> {
+    let ytdlp = resolve_binary("yt-dlp", ytdlp_override).ok_or_else(|| {
+        anyhow!("yt-dlp not found. Please check Settings to configure the path or it will be downloaded automatically.")
+    })?;
 
-    let args = vec![
-        "--dump-json".to_string(),
-        "--no-warnings".to_string(),
-        "--no-check-certificates".to_string(),
-        "--skip-download".to_string(),
-        "--no-playlist".to_string(),
-        "--socket-timeout".to_string(),
-        "15".to_string(),
-        "--retries".to_string(),
-        "2".to_string(),
-        "--extractor-retries".to_string(),
-        "1".to_string(),
-        "--no-check-formats".to_string(),
-        "--geo-bypass".to_string(),
-        url.to_string(),
+    let args = [
+        "--dump-json",
+        "--no-warnings",
+        "--skip-download",
+        "--no-playlist",
+        "--socket-timeout",
+        "15",
+        "--retries",
+        "2",
+        "--extractor-retries",
+        "1",
+        "--no-check-formats",
+        "--geo-bypass",
+        url,
     ];
 
-    let output = Command::new(&ytdlp)
-        .args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| anyhow!("Failed to spawn yt-dlp: {}", e))?;
+    let output = run_ytdlp_with_timeout(&ytdlp, &args, VIDEO_INFO_TIMEOUT).await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -122,21 +136,21 @@ pub async fn fetch_video_info(url: &str) -> Result<VideoInfo> {
 ///
 /// This is more reliable than `--flat-playlist --dump-json` (one-line-per-entry format)
 /// which can break on large playlists, truncated output, or non-YouTube sites.
-pub async fn fetch_playlist_info(url: &str) -> Result<PlaylistInfo> {
+pub async fn fetch_playlist_info(url: &str, ytdlp_override: Option<&str>) -> Result<PlaylistInfo> {
     // Derive the host once — used for platform-aware entry URL construction
     let playlist_host = url::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
         .unwrap_or_default();
-    let ytdlp = resolve_ytdlp()
+    let ytdlp = resolve_binary("yt-dlp", ytdlp_override)
         .ok_or_else(|| anyhow!("yt-dlp not found. Please go to Settings to download it."))?;
 
-    let output = Command::new(&ytdlp)
-        .args([
+    let output = run_ytdlp_with_timeout(
+        &ytdlp,
+        &[
             "--dump-single-json", // Single JSON object for the whole playlist
             "--flat-playlist",    // Don't fetch full info for each entry (fast)
             "--no-warnings",
-            "--no-check-certificates",
             "--socket-timeout",
             "30",
             "--retries",
@@ -145,13 +159,10 @@ pub async fn fetch_playlist_info(url: &str) -> Result<PlaylistInfo> {
             "2",
             "--geo-bypass",
             url,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| anyhow!("Failed to spawn yt-dlp: {}", e))?;
+        ],
+        PLAYLIST_INFO_TIMEOUT,
+    )
+    .await?;
 
     // Capture stderr for better error messages
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -385,4 +396,22 @@ fn parse_video_info(raw: YtDlpRawInfo) -> Result<VideoInfo> {
         subtitles,
         automatic_captions,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_ytdlp_with_timeout_aborts_hung_subprocess() {
+        #[cfg(windows)]
+        let res =
+            run_ytdlp_with_timeout("ping", &["-n", "6", "127.0.0.1"], Duration::from_millis(80))
+                .await;
+        #[cfg(unix)]
+        let res = run_ytdlp_with_timeout("sh", &["-c", "sleep 5"], Duration::from_millis(80)).await;
+
+        let err = res.expect_err("expected subprocess timeout error");
+        assert!(err.to_string().contains("timed out"));
+    }
 }

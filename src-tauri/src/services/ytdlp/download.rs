@@ -1,16 +1,24 @@
 use anyhow::{anyhow, Result};
 use serde::Serialize;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Instant, SystemTime};
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
+use crate::security::path_validator::{
+    has_unsafe_path_prefix, strip_verbatim_prefix, validate_cookie_browser, validate_cookie_file,
+    validate_path,
+};
 use crate::security::url_validator::sanitize_for_logging;
-use crate::services::binary_resolver::{resolve_ffmpeg, resolve_ytdlp};
+use crate::services::binary_resolver::{configure_tokio_command, resolve_binary};
 use crate::services::download_manager::job::ControlSignal;
-use crate::services::ytdlp::progress::{parse_progress_line, ProcessingStatus};
+use crate::services::ytdlp::progress::{parse_progress_line, ProgressTracker};
 
 // ─── Event Payloads ────────────────────────────────────────────────────────────
 
@@ -58,6 +66,12 @@ pub struct ResumedEventPayload {
     pub job_id: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetriedEventPayload {
+    pub job_id: String,
+}
+
 // ─── Download Args ─────────────────────────────────────────────────────────────
 
 pub struct DownloadArgs {
@@ -87,27 +101,38 @@ pub struct DownloadArgs {
     pub embed_thumbnail: bool,
     /// SponsorBlock categories to remove (e.g. ["sponsor", "intro"]). Empty = disabled.
     pub sponsorblock_categories: Vec<String>,
+    /// Optional validated user override path for `yt-dlp`.
+    pub ytdlp_override: Option<String>,
+    /// Optional validated user override path for `ffmpeg`.
+    pub ffmpeg_override: Option<String>,
+    /// Shared set of canonicalized output file paths already claimed by completed jobs.
+    pub claimed_paths: Arc<StdMutex<HashSet<PathBuf>>>,
+}
+
+const PRINT_FILEPATH_PREFIX: &str = "__YTDLP_FILEPATH__:";
+const INACTIVITY_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+const WATCHDOG_POLL_INTERVAL_SECS: u64 = 15;
+
+fn is_inactive_timed_out(elapsed_ms: u64, last_activity_ms: u64, limit_ms: u64) -> bool {
+    elapsed_ms.saturating_sub(last_activity_ms) >= limit_ms
+}
+
+/// Build an output path template using `PathBuf::join` so drive roots like `D:\`
+/// remain `D:\template` instead of turning into drive-relative `D:/template`.
+#[cfg(test)]
+fn join_output_template(output_dir: &str, file_name_template: &str) -> PathBuf {
+    PathBuf::from(output_dir).join(file_name_template)
+}
+
+pub(crate) fn normalize_claimed_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 impl DownloadArgs {
-    /// True when a cookies.txt file is configured AND present on disk.
-    /// A configured-but-missing path is treated as "no file" so we fall back to
-    /// browser cookies instead of handing yt-dlp a bad --cookies path (which
-    /// fails cryptically).
-    fn has_cookie_file(&self) -> bool {
-        let p = self.cookie_file.trim();
-        !p.is_empty() && std::path::Path::new(p).is_file()
-    }
-
-    /// True when a cookies.txt path is configured but does not exist on disk.
-    fn cookie_file_missing(&self) -> bool {
-        let p = self.cookie_file.trim();
-        !p.is_empty() && !std::path::Path::new(p).is_file()
-    }
-
     /// True when a browser is configured for cookie extraction.
     fn has_cookie_browser(&self) -> bool {
-        !self.cookie_browser.is_empty() && self.cookie_browser != "none"
+        let b = self.cookie_browser.trim();
+        !b.is_empty() && !b.eq_ignore_ascii_case("none")
     }
 }
 
@@ -163,9 +188,9 @@ pub async fn run_download(
     app_handle: AppHandle,
     control_rx: watch::Receiver<ControlSignal>,
 ) -> Result<String> {
-    let ytdlp =
-        resolve_ytdlp().ok_or_else(|| anyhow!("yt-dlp not found. Please go to Settings."))?;
-    let ffmpeg = resolve_ffmpeg();
+    let ytdlp = resolve_binary("yt-dlp", args.ytdlp_override.as_deref())
+        .ok_or_else(|| anyhow!("yt-dlp not found. Please go to Settings."))?;
+    let ffmpeg = resolve_binary("ffmpeg", args.ffmpeg_override.as_deref());
 
     let mut cmd_args: Vec<String> = Vec::new();
 
@@ -259,13 +284,22 @@ pub async fn run_download(
         }
     }
 
-    // ── Output path ────────────────────────────────────────────────────────────
-    let output_template = format!(
-        "{}/{}",
-        args.output_dir.trim_end_matches(['/', '\\']),
-        args.file_name_template
-    );
-    cmd_args.extend(["-o".to_string(), output_template]);
+    // ── Output path & per-job temp isolation ──────────────────────────────────
+    // Using `--paths home:` + `--paths temp:` with a relative `-o` template isolates
+    // each job's intermediate `.part`/`.ytdl`/`fNNN` fragments inside its own temp
+    // folder so cancelling one job never deletes fragments of concurrent downloads.
+    let job_temp_dir = job_temp_dir_for(&args.output_dir, &args.job_id);
+    std::fs::create_dir_all(&job_temp_dir)
+        .map_err(|e| anyhow!("Cannot create job temp dir: {}", e))?;
+
+    cmd_args.extend([
+        "--paths".to_string(),
+        format!("home:{}", args.output_dir),
+        "--paths".to_string(),
+        format!("temp:{}", job_temp_dir.to_string_lossy()),
+        "-o".to_string(),
+        args.file_name_template.clone(),
+    ]);
 
     // ── ffmpeg location ────────────────────────────────────────────────────────
     if let Some(ref ffmpeg_path) = ffmpeg {
@@ -281,7 +315,6 @@ pub async fn run_download(
         "--buffer-size".to_string(),
         "16K".to_string(),
         "--no-warnings".to_string(),
-        "--no-check-certificates".to_string(),
         "--retries".to_string(),
         "5".to_string(),
         "--fragment-retries".to_string(),
@@ -293,23 +326,60 @@ pub async fn run_download(
         "30".to_string(),
         "--add-metadata".to_string(),
         "--no-playlist".to_string(),
-        // NOTE: no --continue here. Resuming with --continue on corrupted partial
-        // files causes ffmpeg to get stuck during merge. Restart cleanly every time.
+        // NOTE: pass both --no-part and --no-continue so yt-dlp restarts cleanly
+        // every time without resuming corrupted partial streams.
         "--no-part".to_string(),
+        "--no-continue".to_string(),
+        // `--print` implies `--simulate` unless `--no-simulate` is explicitly passed.
+        "--no-simulate".to_string(),
+        "--print".to_string(),
+        format!("after_move:{PRINT_FILEPATH_PREFIX}%(filepath)s"),
     ]);
 
     // ── Cookies (file takes precedence, applies to every site) ─────────────────
     // A cookies.txt file is the bulletproof path: works for any site and sidesteps
     // Windows browser-cookie decryption failures (Chrome/Edge App-Bound Encryption).
-    if args.cookie_file_missing() {
+    let raw_cookie_file = args.cookie_file.trim();
+    if !raw_cookie_file.is_empty() {
+        if has_unsafe_path_prefix(raw_cookie_file) {
+            return Err(anyhow!(
+                "Invalid cookie file path: network or null-byte paths are not allowed"
+            ));
+        }
+        let is_txt = std::path::Path::new(raw_cookie_file)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("txt"))
+            .unwrap_or(false);
+        if !is_txt {
+            return Err(anyhow!("Invalid cookie file: must be a .txt file"));
+        }
+    }
+
+    let validated_cookie_file = if raw_cookie_file.is_empty() {
+        None
+    } else if !std::path::Path::new(raw_cookie_file).exists() {
         log::warn!(
             "Configured cookie file does not exist — ignoring it: {}",
-            args.cookie_file.trim()
+            raw_cookie_file
         );
+        None
+    } else {
+        validate_cookie_file(raw_cookie_file)?
+    };
+
+    if let Some(ref cookie_path) = validated_cookie_file {
+        cmd_args.extend([
+            "--cookies".to_string(),
+            cookie_path.to_string_lossy().to_string(),
+        ]);
     }
-    if args.has_cookie_file() {
-        cmd_args.extend(["--cookies".to_string(), args.cookie_file.trim().to_string()]);
-    }
+
+    let validated_cookie_browser = if args.has_cookie_browser() {
+        Some(validate_cookie_browser(&args.cookie_browser)?)
+    } else {
+        None
+    };
 
     // ── Platform-specific flags ────────────────────────────────────────────────
     let url_host = url::Url::parse(&args.url)
@@ -332,20 +402,17 @@ pub async fn run_download(
             "Referer:https://www.instagram.com/".to_string(),
         ]);
         // Browser cookies only when no cookies.txt file is set (file already added above).
-        if !args.has_cookie_file() && args.has_cookie_browser() {
-            cmd_args.extend([
-                "--cookies-from-browser".to_string(),
-                args.cookie_browser.clone(),
-            ]);
+        if validated_cookie_file.is_none() {
+            if let Some(ref browser) = validated_cookie_browser {
+                cmd_args.extend(["--cookies-from-browser".to_string(), browser.clone()]);
+            }
         }
     } else if (url_host.contains("twitter") || url_host.contains("x.com"))
-        && !args.has_cookie_file()
-        && args.has_cookie_browser()
+        && validated_cookie_file.is_none()
     {
-        cmd_args.extend([
-            "--cookies-from-browser".to_string(),
-            args.cookie_browser.clone(),
-        ]);
+        if let Some(ref browser) = validated_cookie_browser {
+            cmd_args.extend(["--cookies-from-browser".to_string(), browser.clone()]);
+        }
     }
 
     // ── URL (always last) ──────────────────────────────────────────────────────
@@ -358,32 +425,23 @@ pub async fn run_download(
         sanitize_for_logging(&args.url)
     );
 
+    let job_start_time = SystemTime::now();
+
     // ── Spawn yt-dlp ──────────────────────────────────────────────────────────
     // On Windows: set CREATE_NO_WINDOW so yt-dlp/ffmpeg run silently.
     // The process will be attached to a Job Object immediately after spawn.
-    #[cfg(windows)]
     let mut child = {
-        #[allow(unused_imports)]
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        Command::new(&ytdlp)
-            .args(&cmd_args)
+        let mut cmd = Command::new(&ytdlp);
+        cmd.args(&cmd_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
+            .kill_on_drop(true);
+        configure_tokio_command(&mut cmd);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        cmd.spawn()
             .map_err(|e| anyhow!("Failed to spawn yt-dlp: {}", e))?
     };
-
-    #[cfg(not(windows))]
-    let mut child = Command::new(&ytdlp)
-        .args(&cmd_args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| anyhow!("Failed to spawn yt-dlp: {}", e))?;
 
     // Get the OS PID before moving child into the wait call.
     let child_pid = child.id();
@@ -399,32 +457,47 @@ pub async fn run_download(
     let stdout = child.stdout.take().expect("stdout pipe missing");
     let stderr = child.stderr.take().expect("stderr pipe missing");
 
-    // ── Shared output-file tracker (parsed from yt-dlp stdout) ────────────────
-    let output_path: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
-    let output_path_writer = output_path.clone();
+    // ── Shared output-file tracker & inactivity watchdog (parsed from yt-dlp output) ──
+    let printed_paths: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let printed_paths_writer = printed_paths.clone();
+    let output_paths: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let output_paths_writer = output_paths.clone();
+    let watch_start = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
 
     // ── Stdout task: parse progress + track output file ───────────────────────
     let job_id_for_stdout = args.job_id.clone();
     let app_for_stdout = app_handle.clone();
+    let activity_stdout = last_activity_ms.clone();
     let stdout_task = tokio::spawn(async move {
         let mut reader = BufReader::new(stdout).lines();
-        let mut last_progress = -1f64;
+        let mut tracker = ProgressTracker::new();
 
         while let Ok(Some(line)) = reader.next_line().await {
-            // Track where yt-dlp writes the output file
+            activity_stdout.store(watch_start.elapsed().as_millis() as u64, Ordering::Relaxed);
+
+            // Exact final filepath printed after post-processing/move
+            if let Some(printed) = extract_printed_filepath(&line) {
+                if let Ok(mut guard) = printed_paths_writer.lock() {
+                    if !guard.contains(&printed) {
+                        guard.push(printed);
+                    }
+                }
+                continue;
+            }
+
+            // Track where yt-dlp writes intermediate and final output files
             if let Some(dest) = extract_destination(&line) {
-                if let Ok(mut guard) = output_path_writer.lock() {
-                    *guard = Some(dest);
+                if let Ok(mut guard) = output_paths_writer.lock() {
+                    if !guard.contains(&dest) {
+                        guard.push(dest);
+                    }
                 }
             }
 
-            // Parse and emit progress events
-            if let Some(update) = parse_progress_line(&line) {
-                let changed = (update.progress - last_progress).abs() >= 0.5
-                    || update.status != ProcessingStatus::Downloading;
-
-                if changed {
-                    last_progress = update.progress;
+            // Parse and emit monotonic progress events (no backward jumps across streams)
+            if let Some(parsed) = parse_progress_line(&line) {
+                if let Some(update) = tracker.record(parsed) {
                     let _ = app_for_stdout.emit(
                         "download://progress",
                         ProgressEventPayload {
@@ -442,10 +515,12 @@ pub async fn run_download(
     });
 
     // ── Stderr task: collect error lines concurrently ─────────────────────────
+    let activity_stderr = last_activity_ms.clone();
     let stderr_task = tokio::spawn(async move {
         let mut reader = BufReader::new(stderr).lines();
         let mut lines = Vec::new();
         while let Ok(Some(line)) = reader.next_line().await {
+            activity_stderr.store(watch_start.elapsed().as_millis() as u64, Ordering::Relaxed);
             if !line.trim().is_empty() {
                 lines.push(line);
             }
@@ -453,80 +528,103 @@ pub async fn run_download(
         lines
     });
 
-    // ── Control watcher: reacts immediately to watch channel changes ──────────
+    // ── Control & inactivity watcher ─────────────────────────────────────────
     //
     // Unlike the old 100ms poll loop, tokio::select! wakes immediately when the
-    // sender calls `control_tx.send(ControlSignal::Pause/Cancel)`. This eliminates
-    // the race where a progress event could arrive after the paused event.
-    //
-    // The watcher task owns a clone of job_object_handle (on Windows) and child_pid
-    // so it can terminate the process tree without touching any shared mutex.
+    // sender calls `control_tx.send(ControlSignal::Pause/Cancel)`, AND checks an
+    // inactivity interval so silent/hung downloads terminate cleanly.
     let jid_for_watcher = args.job_id.clone();
     let app_for_watcher = app_handle.clone();
     let output_dir_for_watcher = args.output_dir.clone();
-    // Actual destination parsed from stdout — may live in a subdirectory when the
-    // filename template uses %(uploader)s/%(title)s, which the top-level sweep misses.
-    let output_path_for_watcher = output_path.clone();
+    let job_temp_dir_for_watcher = job_temp_dir.clone();
+    // All destinations parsed from stdout (streams + merged output) for this job only.
+    let output_paths_for_watcher = output_paths.clone();
 
-    // We need to pass the Job Object handle across the spawn boundary.
-    // On Windows: wrap the raw HANDLE in a thread-safe newtype.
-    // On non-Windows: the Option<()> handle is already trivially Send.
+    // We share an Arc<JobHandle> between run_download and control_watcher so the
+    // kernel HANDLE is always closed once via Drop on normal/error exit too.
     #[cfg(windows)]
-    let watcher_job_handle = job_object_handle.map(SendableHandle);
+    let watcher_job_handle = job_object_handle.clone();
     #[cfg(not(windows))]
     let watcher_job_handle = job_object_handle;
 
+    let watcher_acted = Arc::new(AtomicBool::new(false));
+    let watcher_acted_flag = watcher_acted.clone();
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timed_out_flag = timed_out.clone();
+    let activity_watcher = last_activity_ms.clone();
     let mut watcher_rx = control_rx.clone();
     let control_watcher = tokio::spawn(async move {
-        // Wait for any signal that is NOT Run.
-        // changed() resolves as soon as the sender calls send() with any value.
+        let mut tick =
+            tokio::time::interval(std::time::Duration::from_secs(WATCHDOG_POLL_INTERVAL_SECS));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
-            // Wait for the value in the channel to change
-            if watcher_rx.changed().await.is_err() {
-                // Sender was dropped (manager shut down) — stop without killing
-                break;
-            }
-            let signal = watcher_rx.borrow().clone();
-            match signal {
-                ControlSignal::Run => continue, // spurious wakeup, keep waiting
-                ControlSignal::Pause => {
-                    log::info!(
-                        "Job {} received Pause signal — terminating process tree",
-                        jid_for_watcher
-                    );
-                    kill_process_tree(child_pid, watcher_job_handle);
-                    // Emit paused event from inside the watcher so it happens
-                    // AFTER the process is dead — no race with progress events.
-                    let _ = app_for_watcher.emit(
-                        "download://paused",
-                        PausedEventPayload {
-                            job_id: jid_for_watcher.clone(),
-                        },
-                    );
-                    break;
-                }
-                ControlSignal::Cancel => {
-                    log::info!(
-                        "Job {} received Cancel signal — terminating process tree",
-                        jid_for_watcher
-                    );
-                    kill_process_tree(child_pid, watcher_job_handle);
-                    cleanup_temp_files(&output_dir_for_watcher);
-                    // Also clean the actual destination tracked from stdout. This
-                    // covers subdirectory templates (e.g. %(uploader)s/%(title)s)
-                    // whose partials live below output_dir and the sweep above never
-                    // reaches.
-                    if let Some(dest) = output_path_for_watcher.lock().ok().and_then(|g| g.clone())
-                    {
-                        cleanup_tracked_destination(&dest);
+            tokio::select! {
+                changed = watcher_rx.changed() => {
+                    if changed.is_err() {
+                        // Sender was dropped (manager shut down) — stop without killing
+                        break;
                     }
-                    let _ = app_for_watcher.emit(
-                        "download://cancelled",
-                        CancelledEventPayload {
-                            job_id: jid_for_watcher.clone(),
-                        },
-                    );
-                    break;
+                    let signal = watcher_rx.borrow().clone();
+                    match signal {
+                        ControlSignal::Run => continue,
+                        ControlSignal::Pause => {
+                            watcher_acted_flag.store(true, Ordering::Release);
+                            log::info!(
+                                "Job {} received Pause signal — terminating process tree",
+                                jid_for_watcher
+                            );
+                            kill_process_tree(child_pid, watcher_job_handle.as_ref());
+                            let _ = app_for_watcher.emit(
+                                "download://paused",
+                                PausedEventPayload {
+                                    job_id: jid_for_watcher.clone(),
+                                },
+                            );
+                            break;
+                        }
+                        ControlSignal::Cancel => {
+                            watcher_acted_flag.store(true, Ordering::Release);
+                            log::info!(
+                                "Job {} received Cancel signal — terminating process tree",
+                                jid_for_watcher
+                            );
+                            kill_process_tree(child_pid, watcher_job_handle.as_ref());
+                            cleanup_job_temp_dir(&job_temp_dir_for_watcher);
+                            if let Ok(dests) = output_paths_for_watcher.lock() {
+                                for dest in dests.iter() {
+                                    cleanup_tracked_destination(dest, &output_dir_for_watcher);
+                                }
+                            }
+                            let _ = app_for_watcher.emit(
+                                "download://cancelled",
+                                CancelledEventPayload {
+                                    job_id: jid_for_watcher.clone(),
+                                },
+                            );
+                            break;
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    let elapsed = watch_start.elapsed().as_millis() as u64;
+                    let last = activity_watcher.load(Ordering::Relaxed);
+                    if is_inactive_timed_out(elapsed, last, INACTIVITY_TIMEOUT_MS) {
+                        timed_out_flag.store(true, Ordering::Release);
+                        log::warn!(
+                            "Job {} timed out after {}s with no yt-dlp output — terminating process tree",
+                            jid_for_watcher,
+                            INACTIVITY_TIMEOUT_MS / 1000
+                        );
+                        kill_process_tree(child_pid, watcher_job_handle.as_ref());
+                        cleanup_job_temp_dir(&job_temp_dir_for_watcher);
+                        if let Ok(dests) = output_paths_for_watcher.lock() {
+                            for dest in dests.iter() {
+                                cleanup_tracked_destination(dest, &output_dir_for_watcher);
+                            }
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -540,26 +638,71 @@ pub async fn run_download(
 
     // Shut down helper tasks cleanly
     control_watcher.abort();
+    let _ = control_watcher.await;
     stdout_task.await.ok();
     let stderr_lines = stderr_task.await.unwrap_or_default();
+    // Explicitly drop our JobHandle reference now that the child and pipe tasks exited.
+    drop(job_object_handle);
 
     // Check the final signal state to determine why the process exited
+    let acted = watcher_acted.load(Ordering::Acquire);
     let final_signal = control_rx.borrow().clone();
     match final_signal {
         ControlSignal::Pause => {
-            // Process was killed for pause — partial files preserved intentionally.
-            return Err(anyhow!("__paused__"));
+            if !acted {
+                if status.success() {
+                    // Process finished cleanly just before Pause was handled — keep completion.
+                    log::info!(
+                        "Job {} exited 0 right as Pause arrived — keeping completed download",
+                        args.job_id
+                    );
+                } else {
+                    let _ = app_handle.emit(
+                        "download://paused",
+                        PausedEventPayload {
+                            job_id: args.job_id.clone(),
+                        },
+                    );
+                    return Err(anyhow!("__paused__"));
+                }
+            } else {
+                // Process was killed for pause — partial files preserved intentionally.
+                return Err(anyhow!("__paused__"));
+            }
         }
         ControlSignal::Cancel => {
-            // Cleanup already done inside the watcher task.
+            if !acted {
+                // Cancel signal arrived right as process exited — complete cleanup & emit event.
+                cleanup_job_temp_dir(&job_temp_dir);
+                if let Ok(dests) = output_paths.lock() {
+                    for dest in dests.iter() {
+                        cleanup_tracked_destination(dest, &args.output_dir);
+                    }
+                }
+                let _ = app_handle.emit(
+                    "download://cancelled",
+                    CancelledEventPayload {
+                        job_id: args.job_id.clone(),
+                    },
+                );
+            }
             return Err(anyhow!("__cancelled__"));
         }
         ControlSignal::Run => {
-            // Process exited on its own — check exit code.
+            // Process exited on its own — check timeout and exit code.
         }
     }
 
+    if timed_out.load(Ordering::Acquire) {
+        cleanup_job_temp_dir(&job_temp_dir);
+        return Err(anyhow!(
+            "Download timed out after {} minutes with no output from yt-dlp",
+            INACTIVITY_TIMEOUT_MS / 60_000
+        ));
+    }
+
     if !status.success() {
+        cleanup_job_temp_dir(&job_temp_dir);
         let error_lines: Vec<_> = stderr_lines
             .iter()
             .filter(|l| l.to_lowercase().contains("error"))
@@ -577,34 +720,114 @@ pub async fn run_download(
     }
 
     // ── Resolve final output file ──────────────────────────────────────────────
-    // 1st choice: path we parsed from "[download] Destination:" lines
-    let parsed = output_path.lock().ok().and_then(|g| g.clone());
-    if let Some(p) = parsed {
-        if std::path::Path::new(&p).exists() {
-            return Ok(p);
-        }
+    // Priority:
+    // 1. Exact path from `--print after_move:__YTDLP_FILEPATH__:%(filepath)s`
+    // 2. Last non-temp tracked destination outside `job_temp_dir`
+    // 3. Bounded fallback scan (`mtime >= job_start_time`, tracked subdirs, unclaimed)
+    let printed = printed_paths
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let tracked = output_paths
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let resolved = select_printed_output(&printed, &args.output_dir)
+        .or_else(|| select_final_output(&tracked, &job_temp_dir));
+
+    cleanup_job_temp_dir(&job_temp_dir);
+
+    let final_path = if let Some(p) = resolved {
+        p
+    } else {
+        let claimed_snapshot = args
+            .claimed_paths
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        find_most_recent_media_file(
+            &args.output_dir,
+            &tracked,
+            &job_temp_dir,
+            job_start_time,
+            &claimed_snapshot,
+        )?
+    };
+
+    if let Ok(mut guard) = args.claimed_paths.lock() {
+        guard.insert(normalize_claimed_path(Path::new(&final_path)));
     }
-    // 2nd choice: most recently modified media file in output directory
-    find_most_recent_media_file(&args.output_dir)
+    Ok(final_path)
 }
 
 // ─── Windows Job Object ────────────────────────────────────────────────────────
 
-/// On Windows, wraps a raw HANDLE so it can be sent across tokio::spawn boundaries.
-/// SAFETY: We own this handle exclusively and never share it across threads simultaneously.
+/// RAII wrapper around a Windows Job Object `HANDLE`.
+/// Ensures `CloseHandle` is called exactly once whether the download exits normally,
+/// fails, is aborted, or is explicitly terminated via `terminate()`.
 #[cfg(windows)]
-struct SendableHandle(windows::Win32::Foundation::HANDLE);
+struct JobHandle(StdMutex<Option<windows::Win32::Foundation::HANDLE>>);
 
 #[cfg(windows)]
-// SAFETY: HANDLE is essentially a *mut c_void. We control its lifetime and only
-// call TerminateJobObject from one thread at a time.
-unsafe impl Send for SendableHandle {}
+// SAFETY: Access to the inner HANDLE is serialized by `StdMutex`.
+unsafe impl Send for JobHandle {}
+
+#[cfg(windows)]
+// SAFETY: Access to the inner HANDLE is serialized by `StdMutex`.
+unsafe impl Sync for JobHandle {}
+
+#[cfg(windows)]
+impl JobHandle {
+    fn new(handle: windows::Win32::Foundation::HANDLE) -> Self {
+        Self(StdMutex::new(Some(handle)))
+    }
+
+    /// Terminates all processes in the job object and closes the handle once.
+    /// Returns `true` if a live handle was terminated.
+    fn terminate(&self) -> bool {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::JobObjects::TerminateJobObject;
+
+        let handle = self.0.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(h) = handle {
+            unsafe {
+                let _ = TerminateJobObject(h, 1);
+                let _ = CloseHandle(h);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    fn is_open(&self) -> bool {
+        self.0.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        if let Ok(mut guard) = self.0.lock() {
+            if let Some(h) = guard.take() {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+    }
+}
 
 /// Create a Windows Job Object and assign the spawned process to it.
-/// Returns the Job Object HANDLE; ownership is transferred to the caller.
+/// Returns a thread-safe `Arc<JobHandle>` owning the `HANDLE`.
 /// On failure (e.g., PID already dead), logs a warning and returns None.
 #[cfg(windows)]
-fn create_job_object_for_pid(pid: Option<u32>) -> Option<windows::Win32::Foundation::HANDLE> {
+fn create_job_object_for_pid(pid: Option<u32>) -> Option<Arc<JobHandle>> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -661,7 +884,7 @@ fn create_job_object_for_pid(pid: Option<u32>) -> Option<windows::Win32::Foundat
         }
 
         let _ = CloseHandle(proc_handle);
-        Some(job)
+        Some(Arc::new(JobHandle::new(job)))
     }
 }
 
@@ -675,18 +898,15 @@ fn create_job_object_for_pid(pid: Option<u32>) -> Option<windows::Win32::Foundat
 ///
 /// Unix: Sends SIGKILL to the process group so every child receives the signal.
 #[cfg(windows)]
-fn kill_process_tree(pid: Option<u32>, job: Option<SendableHandle>) {
+fn kill_process_tree(pid: Option<u32>, job: Option<&Arc<JobHandle>>) {
     use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::JobObjects::TerminateJobObject;
     use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 
     // Preferred path: terminate via Job Object (kills whole tree atomically)
-    if let Some(SendableHandle(job_handle)) = job {
-        unsafe {
-            let _ = TerminateJobObject(job_handle, 1);
-            let _ = CloseHandle(job_handle);
+    if let Some(job_handle) = job {
+        if job_handle.terminate() {
+            return;
         }
-        return;
     }
 
     // Fallback: terminate just the direct yt-dlp process (ffmpeg may linger)
@@ -701,7 +921,7 @@ fn kill_process_tree(pid: Option<u32>, job: Option<SendableHandle>) {
 }
 
 #[cfg(not(windows))]
-fn kill_process_tree(pid: Option<u32>, _job: Option<()>) {
+fn kill_process_tree(pid: Option<u32>, _job: Option<&()>) {
     use nix::sys::signal::{killpg, Signal};
     use nix::unistd::Pid;
     if let Some(p) = pid {
@@ -709,72 +929,87 @@ fn kill_process_tree(pid: Option<u32>, _job: Option<()>) {
     }
 }
 
-// ─── Temp File Cleanup (cancel path only) ─────────────────────────────────────
+// ─── Temp File Cleanup (per-job isolated) ─────────────────────────────────────
 
-/// Remove yt-dlp temporary files from the output directory after a cancel.
-/// On pause we intentionally skip this — partial files are left in place.
-/// yt-dlp writes intermediate stream files named like `Video.f137.mp4` and
-/// `Video.f140.m4a`. Leaving them after cancel causes merge confusion on retry.
-fn cleanup_temp_files(output_dir: &str) {
-    let path = std::path::Path::new(output_dir);
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
+/// Deterministic per-job temp directory inside `output_dir` (same filesystem for
+/// instant final moves, completely isolated from concurrent downloads).
+pub(crate) fn job_temp_dir_for(output_dir: &str, job_id: &str) -> std::path::PathBuf {
+    std::path::Path::new(output_dir).join(format!(".ytdl-tmp-{job_id}"))
+}
 
-            let ext = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_lowercase())
-                .unwrap_or_default();
-            let name = p.to_string_lossy().to_lowercase();
+/// Remove only this job's isolated temporary directory (never sweeps `output_dir`).
+pub(crate) fn cleanup_job_temp_dir(job_temp_dir: &std::path::Path) {
+    if job_temp_dir.exists() {
+        if let Err(e) = std::fs::remove_dir_all(job_temp_dir) {
+            log::debug!("Could not remove job temp dir {:?}: {}", job_temp_dir, e);
+        }
+    }
+}
 
-            if ext == "part"
-                || ext == "ytdl"
-                || ext == "temp"
-                || name.ends_with(".ytdl")
-                || is_ytdlp_stream_fragment(&p)
-            {
-                let _ = std::fs::remove_file(&p);
-                log::debug!("Cleaned up temp file: {:?}", p);
+/// Clean temp/partial files ONLY for a specific destination path tracked from stdout
+/// for this job, after verifying each candidate file resides inside `output_dir`.
+/// Never sweeps parent directories so concurrent downloads remain untouched.
+fn cleanup_tracked_destination(dest: &str, output_dir: &str) {
+    let trimmed = dest.trim();
+    if trimmed.is_empty() || has_unsafe_path_prefix(trimmed) {
+        return;
+    }
+
+    if std::path::Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        log::warn!(
+            "Skipping cleanup of destination containing '..': {}",
+            trimmed
+        );
+        return;
+    }
+
+    for candidate_str in [
+        trimmed.to_string(),
+        format!("{trimmed}.part"),
+        format!("{trimmed}.ytdl"),
+    ] {
+        let candidate = std::path::Path::new(&candidate_str);
+        if candidate.is_file() {
+            match validate_path(&candidate_str, output_dir) {
+                Ok(validated) => {
+                    let _ = std::fs::remove_file(&validated);
+                    log::debug!("Cleaned up tracked temp file: {:?}", validated);
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Skipping cleanup of destination outside output_dir ({}): {}",
+                        candidate_str,
+                        e
+                    );
+                }
             }
         }
     }
 }
 
-/// Clean temp/partial files for a specific destination path tracked from stdout.
-///
-/// `cleanup_temp_files` only sweeps the top-level output_dir. When the filename
-/// template nests into subdirectories (e.g. `%(uploader)s/%(title)s`), yt-dlp
-/// writes partials below output_dir where that sweep never looks. This removes
-/// the destination file itself plus its common temp siblings, then sweeps the
-/// destination's parent directory for stream fragments.
-fn cleanup_tracked_destination(dest: &str) {
-    let dest_path = std::path::Path::new(dest);
-
-    // Remove the tracked file and its common temp siblings if present.
-    for candidate in [
-        dest_path.to_path_buf(),
-        std::path::PathBuf::from(format!("{dest}.part")),
-        std::path::PathBuf::from(format!("{dest}.ytdl")),
-    ] {
-        if candidate.is_file() {
-            let _ = std::fs::remove_file(&candidate);
-            log::debug!("Cleaned up tracked temp file: {:?}", candidate);
+/// Select the final output file from tracked destinations, preferring the most recent
+/// destination outside `job_temp_dir` (e.g. the merged output over stream fragments).
+fn select_final_output(tracked: &[String], job_temp_dir: &std::path::Path) -> Option<String> {
+    let norm_temp = job_temp_dir
+        .canonicalize()
+        .unwrap_or_else(|_| job_temp_dir.to_path_buf());
+    for candidate in tracked.iter().rev() {
+        let p = std::path::Path::new(candidate);
+        if !p.is_file() {
+            continue;
+        }
+        let in_temp = p
+            .canonicalize()
+            .map(|cp| cp.starts_with(&norm_temp))
+            .unwrap_or_else(|_| p.starts_with(job_temp_dir));
+        if !in_temp && !is_ytdlp_stream_fragment(p) {
+            return Some(candidate.clone());
         }
     }
-
-    // Sweep the destination's parent directory for stream fragments and other
-    // temp files. Skip if the parent equals nothing useful (e.g. bare filename).
-    if let Some(parent) = dest_path.parent() {
-        if let Some(parent_str) = parent.to_str() {
-            if !parent_str.is_empty() {
-                cleanup_temp_files(parent_str);
-            }
-        }
-    }
+    None
 }
 
 /// Returns true if the path looks like a yt-dlp intermediate stream fragment.
@@ -820,42 +1055,132 @@ fn extract_destination(line: &str) -> Option<String> {
     None
 }
 
-/// Find the most recently modified media file in a directory (fallback).
-fn find_most_recent_media_file(dir: &str) -> Result<String> {
-    let path = std::path::Path::new(dir);
-    if !path.exists() {
+/// Parse `--print after_move:__YTDLP_FILEPATH__:%(filepath)s` output lines.
+fn extract_printed_filepath(line: &str) -> Option<String> {
+    let rest = line.strip_prefix(PRINT_FILEPATH_PREFIX)?.trim();
+    if rest.is_empty() || rest == "NA" {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
+/// Select the exact final output printed by `after_move`, confined to `output_dir`.
+fn select_printed_output(printed: &[String], output_dir: &str) -> Option<String> {
+    for candidate in printed.iter().rev() {
+        let p = Path::new(candidate);
+        if p.is_file() && validate_path(candidate, output_dir).is_ok() {
+            return Some(
+                strip_verbatim_prefix(p.to_path_buf())
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+    }
+    None
+}
+
+/// Collect candidate directories for bounded fallback discovery: tracked
+/// subdirectories inside `output_dir` (outside `job_temp_dir`) plus `output_dir`.
+fn collect_fallback_search_dirs(
+    output_dir: &str,
+    tracked: &[String],
+    job_temp_dir: &Path,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let norm_temp = job_temp_dir
+        .canonicalize()
+        .unwrap_or_else(|_| job_temp_dir.to_path_buf());
+
+    for dest in tracked.iter().rev() {
+        let Some(parent) = Path::new(dest).parent() else {
+            continue;
+        };
+        if !parent.is_dir() {
+            continue;
+        }
+        let in_temp = parent
+            .canonicalize()
+            .map(|cp| cp.starts_with(&norm_temp))
+            .unwrap_or_else(|_| parent.starts_with(job_temp_dir));
+        if in_temp {
+            continue;
+        }
+        if let Ok(validated_dir) = validate_path(&parent.to_string_lossy(), output_dir) {
+            let clean_dir = strip_verbatim_prefix(validated_dir);
+            if !dirs.contains(&clean_dir) {
+                dirs.push(clean_dir);
+            }
+        }
+    }
+
+    let root = PathBuf::from(output_dir);
+    let clean_root = root
+        .canonicalize()
+        .map(strip_verbatim_prefix)
+        .unwrap_or(root);
+    if !dirs.contains(&clean_root) {
+        dirs.push(clean_root);
+    }
+    dirs
+}
+
+/// Find the most recently modified unclaimed media file created on or after
+/// `job_start_time` across tracked subdirectories and `dir` (bounded fallback).
+fn find_most_recent_media_file(
+    dir: &str,
+    tracked: &[String],
+    job_temp_dir: &Path,
+    job_start_time: SystemTime,
+    claimed: &HashSet<PathBuf>,
+) -> Result<String> {
+    let root = Path::new(dir);
+    if !root.exists() {
         return Err(anyhow!("Output directory does not exist: {}", dir));
     }
     let media_exts = [
         "mp4", "mkv", "webm", "mp3", "m4a", "ogg", "opus", "flac", "wav", "avi", "mov",
     ];
-    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
-    for entry in std::fs::read_dir(path).map_err(|e| anyhow!("Cannot read output dir: {}", e))? {
-        let entry = entry?;
-        let p = entry.path();
-        if !p.is_file() {
+    let search_dirs = collect_fallback_search_dirs(dir, tracked, job_temp_dir);
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+
+    for search_dir in search_dirs {
+        let Ok(entries) = std::fs::read_dir(&search_dir) else {
             continue;
-        }
-        let ext = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_lowercase())
-            .unwrap_or_default();
-        if !media_exts.contains(&ext.as_str()) {
-            continue;
-        }
-        if is_ytdlp_stream_fragment(&p) {
-            continue;
-        }
-        if let Ok(meta) = entry.metadata() {
-            if let Ok(modified) = meta.modified() {
-                let is_newer = best.as_ref().is_none_or(|(t, _)| modified > *t);
-                if is_newer {
-                    best = Some((modified, p));
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_lowercase())
+                .unwrap_or_default();
+            if !media_exts.contains(&ext.as_str()) {
+                continue;
+            }
+            if is_ytdlp_stream_fragment(&p) {
+                continue;
+            }
+            if claimed.contains(&normalize_claimed_path(&p)) {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    if modified < job_start_time {
+                        continue;
+                    }
+                    let is_newer = best.as_ref().is_none_or(|(t, _)| modified > *t);
+                    if is_newer {
+                        best = Some((modified, p));
+                    }
                 }
             }
         }
     }
+
     best.map(|(_, p)| p.to_string_lossy().to_string())
         .ok_or_else(|| {
             anyhow!(
@@ -863,4 +1188,226 @@ fn find_most_recent_media_file(dir: &str) -> Result<String> {
                 dir
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(name: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ytdl_dl_test_{}_{}", name, nanos));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn job_handle_terminate_is_idempotent_and_closes_once() {
+        use windows::Win32::System::JobObjects::CreateJobObjectW;
+        let raw = unsafe { CreateJobObjectW(None, windows::core::PCWSTR::null()) }.unwrap();
+        let jh = Arc::new(JobHandle::new(raw));
+        assert!(jh.is_open());
+        assert!(jh.terminate());
+        assert!(!jh.is_open());
+        // Second terminate must be a safe no-op (no double-CloseHandle)
+        assert!(!jh.terminate());
+        drop(jh);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn job_handle_drop_closes_unterminated_handle() {
+        use windows::Win32::System::JobObjects::CreateJobObjectW;
+        let raw = unsafe { CreateJobObjectW(None, windows::core::PCWSTR::null()) }.unwrap();
+        let jh = Arc::new(JobHandle::new(raw));
+        assert!(jh.is_open());
+        drop(jh);
+    }
+
+    #[test]
+    fn cancel_cleanup_preserves_concurrent_job_fragments() {
+        let out_dir = make_temp_dir("concurrent");
+        let out_str = out_dir.to_string_lossy().to_string();
+
+        // Job A isolated temp + tracked files
+        let tmp_a = job_temp_dir_for(&out_str, "job-a");
+        fs::create_dir_all(&tmp_a).unwrap();
+        let frag_a = tmp_a.join("VideoA.f137.mp4");
+        fs::write(&frag_a, b"a").unwrap();
+        let tracked_a = out_dir.join("VideoA.mp4");
+        fs::write(&tracked_a, b"a").unwrap();
+        let tracked_a_part = out_dir.join("VideoA.mp4.part");
+        fs::write(&tracked_a_part, b"a").unwrap();
+
+        // Job B isolated temp + active stream fragment in shared output_dir
+        let tmp_b = job_temp_dir_for(&out_str, "job-b");
+        fs::create_dir_all(&tmp_b).unwrap();
+        let frag_b_in_tmp = tmp_b.join("VideoB.f140.m4a");
+        fs::write(&frag_b_in_tmp, b"b").unwrap();
+        let frag_b_in_out = out_dir.join("VideoB.f137.mp4");
+        fs::write(&frag_b_in_out, b"b").unwrap();
+
+        // Cancel Job A
+        cleanup_job_temp_dir(&tmp_a);
+        cleanup_tracked_destination(tracked_a.to_str().unwrap(), &out_str);
+
+        assert!(!tmp_a.exists());
+        assert!(!tracked_a.exists());
+        assert!(!tracked_a_part.exists());
+
+        // Job B files must remain completely intact
+        assert!(frag_b_in_tmp.exists());
+        assert!(frag_b_in_out.exists());
+
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn cleanup_tracked_destination_refuses_paths_outside_output_dir() {
+        let out_dir = make_temp_dir("confined_out");
+        let outside = make_temp_dir("confined_outside");
+        let victim = outside.join("important.mp4");
+        fs::write(&victim, b"keep").unwrap();
+
+        cleanup_tracked_destination(victim.to_str().unwrap(), out_dir.to_str().unwrap());
+        assert!(victim.exists());
+
+        let _ = fs::remove_dir_all(&out_dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn select_final_output_prefers_merged_file_over_temp_streams() {
+        let out_dir = make_temp_dir("select_final");
+        let tmp_dir = job_temp_dir_for(out_dir.to_str().unwrap(), "job-1");
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let stream_v = tmp_dir.join("Video.f137.mp4");
+        let stream_a = tmp_dir.join("Video.f140.m4a");
+        let merged = out_dir.join("Video.mp4");
+        fs::write(&stream_v, b"v").unwrap();
+        fs::write(&stream_a, b"a").unwrap();
+        fs::write(&merged, b"merged").unwrap();
+
+        let tracked = vec![
+            stream_v.to_string_lossy().to_string(),
+            stream_a.to_string_lossy().to_string(),
+            merged.to_string_lossy().to_string(),
+        ];
+
+        assert_eq!(
+            select_final_output(&tracked, &tmp_dir).as_deref(),
+            Some(merged.to_string_lossy().as_ref())
+        );
+
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn printed_filepath_resolution_confines_to_output_dir() {
+        let out_dir = make_temp_dir("printed_out");
+        let outside = make_temp_dir("printed_outside");
+        let sub = out_dir.join("CreatorName");
+        fs::create_dir_all(&sub).unwrap();
+
+        let exact = sub.join("Episode 1.mp4");
+        fs::write(&exact, b"video").unwrap();
+        let rogue = outside.join("rogue.mp4");
+        fs::write(&rogue, b"rogue").unwrap();
+
+        assert!(extract_printed_filepath("__YTDLP_FILEPATH__:NA").is_none());
+        assert!(extract_printed_filepath("__YTDLP_FILEPATH__:   ").is_none());
+        assert_eq!(
+            extract_printed_filepath(&format!("__YTDLP_FILEPATH__:{}", exact.to_string_lossy()))
+                .as_deref(),
+            Some(exact.to_string_lossy().as_ref())
+        );
+
+        let candidates = vec![exact.to_string_lossy().to_string()];
+        assert_eq!(
+            select_printed_output(&candidates, out_dir.to_str().unwrap()).as_deref(),
+            Some(exact.to_string_lossy().as_ref())
+        );
+
+        let outside_only = vec![rogue.to_string_lossy().to_string()];
+        assert!(select_printed_output(&outside_only, out_dir.to_str().unwrap()).is_none());
+
+        let _ = fs::remove_dir_all(&out_dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn fallback_media_search_bounds_mtime_subdir_and_claimed() {
+        let out_dir = make_temp_dir("fallback_bounded");
+        let tmp_dir = job_temp_dir_for(out_dir.to_str().unwrap(), "job-1");
+        let sub_dir = out_dir.join("UploaderSub");
+        fs::create_dir_all(&tmp_dir).unwrap();
+        fs::create_dir_all(&sub_dir).unwrap();
+
+        let now = SystemTime::now();
+        let old_time = now - std::time::Duration::from_secs(60);
+
+        // Old file created before job start must be ignored
+        let old_file = out_dir.join("OldVideo.mp4");
+        {
+            let f = fs::File::create(&old_file).unwrap();
+            f.set_modified(old_time).unwrap();
+        }
+
+        // Concurrent job file already claimed must be ignored even if newer
+        let claimed_file = out_dir.join("ConcurrentClaimed.mp4");
+        fs::write(&claimed_file, b"claimed").unwrap();
+        let mut claimed = HashSet::new();
+        claimed.insert(normalize_claimed_path(&claimed_file));
+
+        // Actual file in tracked subdirectory created after job_start_time
+        let tracked_stub = sub_dir.join("RemuxedTarget.mp4");
+        let actual_file = sub_dir.join("RemuxedTarget.mkv");
+        fs::write(&actual_file, b"mkv").unwrap();
+
+        let found = find_most_recent_media_file(
+            out_dir.to_str().unwrap(),
+            &[tracked_stub.to_string_lossy().to_string()],
+            &tmp_dir,
+            now - std::time::Duration::from_secs(1),
+            &claimed,
+        )
+        .unwrap();
+
+        assert_eq!(
+            normalize_claimed_path(Path::new(&found)),
+            normalize_claimed_path(&actual_file)
+        );
+
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn inactivity_watchdog_and_drive_root_paths_behave_safely() {
+        assert!(!is_inactive_timed_out(599_999, 0, INACTIVITY_TIMEOUT_MS));
+        assert!(is_inactive_timed_out(600_000, 0, INACTIVITY_TIMEOUT_MS));
+        assert!(!is_inactive_timed_out(
+            600_000,
+            100_000,
+            INACTIVITY_TIMEOUT_MS
+        ));
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                join_output_template(r"D:\", "%(title)s.%(ext)s"),
+                PathBuf::from(r"D:\%(title)s.%(ext)s")
+            );
+            assert_eq!(
+                job_temp_dir_for(r"D:\", "job-1"),
+                PathBuf::from(r"D:\.ytdl-tmp-job-1")
+            );
+        }
+    }
 }

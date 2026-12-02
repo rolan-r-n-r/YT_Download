@@ -1,7 +1,10 @@
+use crate::database::run_db;
 use crate::security::url_validator::validate_url;
 use crate::services::ytdlp::info::{fetch_playlist_info, fetch_video_info};
+use crate::AppState;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use tauri::State;
 
 // ─── Types mirroring the frontend TypeScript types ────────────────────────────
 
@@ -67,11 +70,14 @@ pub struct PlaylistInfo {
 // ─── Commands ─────────────────────────────────────────────────────────────────
 
 #[tauri::command]
-pub async fn get_video_info(url: String) -> Result<VideoInfo, String> {
+pub async fn get_video_info(url: String, state: State<'_, AppState>) -> Result<VideoInfo, String> {
     // Validate URL first (security)
     let validated_url = validate_url(&url).map_err(|e| e.to_string())?;
+    let ytdlp_override = run_db(&state.db, |db| db.get_setting("ytdlpPath"))
+        .await
+        .unwrap_or_default();
 
-    let info = fetch_video_info(&validated_url)
+    let info = fetch_video_info(&validated_url, ytdlp_override.as_deref())
         .await
         .map_err(|e| format!("Failed to fetch video info: {}", e))?;
 
@@ -79,10 +85,16 @@ pub async fn get_video_info(url: String) -> Result<VideoInfo, String> {
 }
 
 #[tauri::command]
-pub async fn get_playlist_info(url: String) -> Result<PlaylistInfo, String> {
+pub async fn get_playlist_info(
+    url: String,
+    state: State<'_, AppState>,
+) -> Result<PlaylistInfo, String> {
     let validated_url = validate_url(&url).map_err(|e| e.to_string())?;
+    let ytdlp_override = run_db(&state.db, |db| db.get_setting("ytdlpPath"))
+        .await
+        .unwrap_or_default();
 
-    let info = fetch_playlist_info(&validated_url)
+    let info = fetch_playlist_info(&validated_url, ytdlp_override.as_deref())
         .await
         .map_err(|e| format!("Failed to fetch playlist: {}", e))?;
 

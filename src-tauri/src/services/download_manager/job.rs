@@ -120,19 +120,36 @@ pub struct DownloadJob {
     pub completed_at: Option<i64>,
     // Original options for retry
     pub opts: DownloadOptions,
+    /// Monotonic attempt generation incremented whenever a job starts, pauses/cancels
+    /// via non-active transition, resumes, or retries. Prevents stale tasks from
+    /// mutating state or deleting DB rows belonging to a newer attempt.
+    pub attempt_id: u64,
     /// The sending half of the per-job control channel.
     /// Call `control_tx.send(ControlSignal::Pause)` or `::Cancel` to stop the task.
     /// Each `start_job` call replaces this with a fresh channel.
     pub control_tx: watch::Sender<ControlSignal>,
 }
 
-impl DownloadJob {
-    pub fn new(opts: DownloadOptions) -> Self {
-        let format = if opts.audio_only {
+/// Compute the expected container/audio format from download options.
+pub fn compute_format(audio_only: bool, audio_format: &str, video_codec: &str) -> String {
+    if audio_only {
+        let af = audio_format.trim().to_ascii_lowercase();
+        if af.is_empty() {
             "mp3".to_string()
         } else {
-            "mp4".to_string()
-        };
+            af
+        }
+    } else {
+        match video_codec.trim().to_ascii_lowercase().as_str() {
+            "vp9" | "av1" | "av01" => "mkv".to_string(),
+            _ => "mp4".to_string(),
+        }
+    }
+}
+
+impl DownloadJob {
+    pub fn new(opts: DownloadOptions) -> Self {
+        let format = compute_format(opts.audio_only, &opts.audio_format, &opts.video_codec);
         let now = chrono::Utc::now().timestamp_millis();
         // Dummy channel — replaced by a live channel each time start_job() is called.
         // The initial value is Run so receivers see no signal until the manager acts.
@@ -161,6 +178,7 @@ impl DownloadJob {
             file_size: None,
             created_at: now,
             completed_at: None,
+            attempt_id: 0,
             control_tx,
             opts,
         }
@@ -250,6 +268,12 @@ impl DownloadJob {
             p.error
         };
 
+        let format = if p.format.trim().is_empty() {
+            compute_format(opts.audio_only, &opts.audio_format, &opts.video_codec)
+        } else {
+            p.format
+        };
+
         let (control_tx, _) = watch::channel(ControlSignal::Run);
 
         Self {
@@ -261,7 +285,7 @@ impl DownloadJob {
             duration: p.duration,
             quality: p.quality,
             audio_only: p.audio_only,
-            format: p.format,
+            format,
             status,
             progress: if interrupted { 0.0 } else { p.progress },
             speed: String::new(),
@@ -271,8 +295,72 @@ impl DownloadJob {
             file_size: p.file_size,
             created_at: p.created_at,
             completed_at: p.completed_at,
+            attempt_id: 0,
             control_tx,
             opts,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_opts(audio_only: bool, audio_format: &str, video_codec: &str) -> DownloadOptions {
+        DownloadOptions {
+            job_id: "job-1".to_string(),
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+            quality: "1080p".to_string(),
+            audio_only,
+            subtitle_enabled: false,
+            subtitle_language: "en".to_string(),
+            subtitle_mode: "embed".to_string(),
+            subtitle_include_auto: false,
+            output_dir: "C:\\Downloads".to_string(),
+            file_name_template: "%(title)s.%(ext)s".to_string(),
+            cookie_browser: "none".to_string(),
+            cookie_file: String::new(),
+            video_codec: video_codec.to_string(),
+            audio_format: audio_format.to_string(),
+            audio_quality: "192".to_string(),
+            embed_thumbnail: false,
+            sponsorblock_categories: Vec::new(),
+            title: Some("Sample Video".to_string()),
+            thumbnail: Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".to_string()),
+            uploader: Some("Sample Channel".to_string()),
+            duration: Some(212),
+        }
+    }
+
+    #[test]
+    fn compute_format_matches_audio_and_video_codecs() {
+        assert_eq!(
+            DownloadJob::new(sample_opts(true, "opus", "auto")).format,
+            "opus"
+        );
+        assert_eq!(
+            DownloadJob::new(sample_opts(true, "FLAC", "auto")).format,
+            "flac"
+        );
+        assert_eq!(
+            DownloadJob::new(sample_opts(true, "", "auto")).format,
+            "mp3"
+        );
+        assert_eq!(
+            DownloadJob::new(sample_opts(false, "mp3", "vp9")).format,
+            "mkv"
+        );
+        assert_eq!(
+            DownloadJob::new(sample_opts(false, "mp3", "av01")).format,
+            "mkv"
+        );
+        assert_eq!(
+            DownloadJob::new(sample_opts(false, "mp3", "h264")).format,
+            "mp4"
+        );
+        assert_eq!(
+            DownloadJob::new(sample_opts(false, "mp3", "auto")).format,
+            "mp4"
+        );
     }
 }
