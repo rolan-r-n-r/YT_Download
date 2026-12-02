@@ -154,6 +154,10 @@ mod tests {
             .as_nanos();
         let temp_dir = std::env::temp_dir().join(format!("ytdl_resolver_test_{nanos}"));
         std::fs::create_dir_all(&temp_dir).unwrap();
+        // Normalize 8.3 short names (e.g. RUNNER~1 on GitHub Actions) and symlinks (/var -> /private/var).
+        let canonical_dir = crate::security::path_validator::strip_verbatim_prefix(
+            temp_dir.canonicalize().unwrap(),
+        );
 
         let fake_ytdlp = temp_dir.join(platform_binary_name("yt-dlp"));
         let fake_ffmpeg = temp_dir.join(platform_binary_name("ffmpeg"));
@@ -163,8 +167,11 @@ mod tests {
             std::fs::write(f, b"").unwrap();
         }
 
+        let expected_ytdlp = canonical_dir.join(platform_binary_name("yt-dlp"));
+        let expected_ffprobe = canonical_dir.join(platform_binary_name("ffprobe"));
+
         let resolved = resolve_binary("yt-dlp", Some(&fake_ytdlp.to_string_lossy())).unwrap();
-        assert_eq!(PathBuf::from(&resolved), fake_ytdlp);
+        assert_eq!(PathBuf::from(&resolved), expected_ytdlp);
 
         // Wrong stem / UNC override must return None (must not silently fall back)
         assert!(resolve_binary("yt-dlp", Some(&wrong_bin.to_string_lossy())).is_none());
@@ -174,7 +181,7 @@ mod tests {
         let resolved_ff = resolve_binary("ffmpeg", Some(&fake_ffmpeg.to_string_lossy()));
         let resolved_probe =
             resolve_ffprobe_for(resolved_ff.as_deref(), Some(&fake_ffmpeg.to_string_lossy()));
-        assert_eq!(resolved_probe.map(PathBuf::from), Some(fake_ffprobe));
+        assert_eq!(resolved_probe.map(PathBuf::from), Some(expected_ffprobe));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
