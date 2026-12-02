@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.3.0](https://github.com/rolan-r-n-r/YT_Download/compare/v1.2.0...v1.3.0) (2026-12-02)
+
+
+### Features
+
+* **pages:** upgrade downloader, playlist, queue, history, and settings UX ([f0ec7da](https://github.com/rolan-r-n-r/YT_Download/commit/f0ec7da14d00c0dbcd5d4be9ac1bbd9f0ad4eb01))
+* **ui:** decouple listeners, add theme/font/virtualizer foundations, and accessible modals ([b12d74d](https://github.com/rolan-r-n-r/YT_Download/commit/b12d74d450a02eee160d7bbdb12a45abd85371ab))
+
+
+### Bug Fixes
+
+* **ci:** resolve macOS and Linux Clippy warnings ([5568dca](https://github.com/rolan-r-n-r/YT_Download/commit/5568dca08f670a5688e5e3e726a62b12d5c4a40e))
+* **db:** flatten database module, add migrations/pragmas, and batch settings ([b67171f](https://github.com/rolan-r-n-r/YT_Download/commit/b67171f8ad6147566f200f8202b49d4988d21865))
+* **downloader:** harden process cleanup, watchdog timeouts, and queue state ([d580745](https://github.com/rolan-r-n-r/YT_Download/commit/d5807454ef012ee3c1f7555dc8c2eba59b53acab))
+* **security:** harden capabilities, validators, TLS, and updater checks ([9676f5a](https://github.com/rolan-r-n-r/YT_Download/commit/9676f5a542ee4b685db5ed778ddf7c6b61d74a8d))
+* **setup:** add SHA-256 verification, atomic staging, and macOS cfg fix ([918cc7a](https://github.com/rolan-r-n-r/YT_Download/commit/918cc7a80a26aae695fd2c5ad68cdf29c57233ec))
+* **state:** fix settings hydration, queueStore races, and shared helpers ([a0f90cf](https://github.com/rolan-r-n-r/YT_Download/commit/a0f90cf3524a642aba3cc678031b2e2937f9dcfb))
+
 ## [1.2.0](https://github.com/Mrtracker-new/YT_Download/compare/v1.1.1...v1.2.0) (2026-06-28)
 
 
