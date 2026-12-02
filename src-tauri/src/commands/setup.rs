@@ -1,7 +1,94 @@
+use crate::database::run_db;
+use crate::AppState;
 use futures_util::StreamExt;
+use once_cell::sync::Lazy;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::io::Write;
-use tauri::{AppHandle, Emitter};
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Emitter, State};
+use tokio::sync::Mutex as AsyncMutex;
+
+pub(crate) static HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .user_agent(concat!("YT-Downloader-Tauri/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("Failed to initialize shared HTTP client")
+});
+
+static YTDLP_SETUP_LOCK: Lazy<AsyncMutex<()>> = Lazy::new(|| AsyncMutex::new(()));
+static FFMPEG_SETUP_LOCK: Lazy<AsyncMutex<()>> = Lazy::new(|| AsyncMutex::new(()));
+
+const YTDLP_SHA256SUMS_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Parse a `SHA2-256SUMS` text manifest (`<hex>  <filename>` or `<hex> *<filename>`)
+/// and return the expected lowercase 64-char hex digest for `asset_name`.
+fn parse_sha256_sums(manifest: &str, asset_name: &str) -> Option<String> {
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let hash = parts.next()?.trim();
+        let file = parts.next()?.trim().trim_start_matches('*');
+        if file == asset_name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+async fn fetch_ytdlp_expected_sha256(asset_name: &str) -> Result<String, String> {
+    let response = HTTP_CLIENT
+        .get(YTDLP_SHA256SUMS_URL)
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch yt-dlp SHA2-256SUMS: {e}"))?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "Failed to fetch yt-dlp SHA2-256SUMS: HTTP {}",
+            response.status()
+        ));
+    }
+
+    let manifest = response
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read yt-dlp SHA2-256SUMS: {e}"))?;
+
+    parse_sha256_sums(&manifest, asset_name)
+        .ok_or_else(|| format!("Checksum entry for '{asset_name}' not found in SHA2-256SUMS"))
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,11 +124,21 @@ fn emit_progress(app: &AppHandle, name: &str, progress: f64, status: &str, messa
 
 /// Check which binaries are available without downloading anything.
 #[tauri::command]
-pub async fn check_setup() -> Result<BinaryCheckResult, String> {
-    use crate::services::binary_resolver::{resolve_ffmpeg, resolve_ffprobe, resolve_ytdlp};
-    let ytdlp = resolve_ytdlp();
-    let ffmpeg = resolve_ffmpeg();
-    let ffprobe = resolve_ffprobe();
+pub async fn check_setup(state: State<'_, AppState>) -> Result<BinaryCheckResult, String> {
+    use crate::services::binary_resolver::{resolve_binary, resolve_ffprobe_for};
+
+    let (ytdlp_override, ffmpeg_override) = run_db(&state.db, |db| {
+        Ok((
+            db.get_setting("ytdlpPath").unwrap_or_default(),
+            db.get_setting("ffmpegPath").unwrap_or_default(),
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let ytdlp = resolve_binary("yt-dlp", ytdlp_override.as_deref());
+    let ffmpeg = resolve_binary("ffmpeg", ffmpeg_override.as_deref());
+    let ffprobe = resolve_ffprobe_for(ffmpeg.as_deref(), ffmpeg_override.as_deref());
     // A partial ffmpeg install (ffmpeg present but ffprobe missing — e.g. older
     // app versions that only extracted ffmpeg.exe) breaks SponsorBlock cutting.
     // Treat it as needing setup so the ffmpeg bundle is re-downloaded with both.
@@ -57,46 +154,61 @@ pub async fn check_setup() -> Result<BinaryCheckResult, String> {
     })
 }
 
-/// Download yt-dlp binary from GitHub releases with progress events.
+/// Download yt-dlp binary from GitHub releases with progress events,
+/// single-flight locking, atomic staging, and SHA-256 verification.
 #[tauri::command]
 pub async fn download_ytdlp(app_handle: AppHandle) -> Result<String, String> {
+    let _guard = YTDLP_SETUP_LOCK.lock().await;
+    match download_ytdlp_inner(&app_handle).await {
+        Ok(path) => Ok(path),
+        Err(err) => {
+            emit_progress(&app_handle, "yt-dlp", 0.0, "error", &err);
+            Err(err)
+        }
+    }
+}
+
+async fn download_ytdlp_inner(app_handle: &AppHandle) -> Result<String, String> {
     use crate::services::binary_resolver::get_app_bin_dir;
 
     let bin_dir =
         get_app_bin_dir().ok_or_else(|| "Cannot determine app data directory".to_string())?;
 
-    let binary_name = if cfg!(windows) {
-        "yt-dlp.exe"
-    } else {
-        "yt-dlp"
-    };
-    let dest = bin_dir.join(binary_name);
-
-    // Use different URL for different platforms
-    let url = if cfg!(windows) {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+    let (url, asset_name, binary_name) = if cfg!(windows) {
+        (
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+            "yt-dlp.exe",
+            "yt-dlp.exe",
+        )
     } else if cfg!(target_os = "macos") {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+        (
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos",
+            "yt-dlp_macos",
+            "yt-dlp",
+        )
     } else {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+        (
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp",
+            "yt-dlp",
+            "yt-dlp",
+        )
     };
+
+    let dest = bin_dir.join(binary_name);
+    let tmp_path = bin_dir.join(format!("{binary_name}.tmp"));
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
     emit_progress(
-        &app_handle,
+        app_handle,
         "yt-dlp",
         0.0,
         "downloading",
         "Starting download...",
     );
 
-    let client = reqwest::Client::builder()
-        .user_agent("YT-Downloader-Tauri/1.0")
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let response = client
+    let response = HTTP_CLIENT
         .get(url)
+        .timeout(std::time::Duration::from_secs(300))
         .send()
         .await
         .map_err(|e| format!("Network error: {}. Check your internet connection.", e))?;
@@ -108,23 +220,25 @@ pub async fn download_ytdlp(app_handle: AppHandle) -> Result<String, String> {
     let total = response.content_length().unwrap_or(0);
     let mut stream = response.bytes_stream();
 
-    let mut file = std::fs::File::create(&dest)
-        .map_err(|e| format!("Cannot create file at {:?}: {}", dest, e))?;
+    let mut file = std::fs::File::create(&tmp_path)
+        .map_err(|e| format!("Cannot create staging file at {:?}: {}", tmp_path, e))?;
 
+    let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
 
     while let Some(chunk_result) = stream.next().await {
         let chunk = chunk_result.map_err(|e| format!("Download interrupted: {}", e))?;
         file.write_all(&chunk)
             .map_err(|e| format!("Write error: {}", e))?;
+        hasher.update(&chunk);
         downloaded += chunk.len() as u64;
 
         if total > 0 {
-            let progress = (downloaded as f64 / total as f64) * 100.0;
+            let progress = (downloaded as f64 / total as f64) * 95.0;
             let mb_done = downloaded as f64 / 1_048_576.0;
             let mb_total = total as f64 / 1_048_576.0;
             emit_progress(
-                &app_handle,
+                app_handle,
                 "yt-dlp",
                 progress,
                 "downloading",
@@ -133,156 +247,205 @@ pub async fn download_ytdlp(app_handle: AppHandle) -> Result<String, String> {
         }
     }
 
-    // On Unix, make executable
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(&dest) {
-            let mut perms = meta.permissions();
-            perms.set_mode(0o755);
-            let _ = std::fs::set_permissions(&dest, perms);
-        }
+    file.flush().map_err(|e| format!("Flush error: {}", e))?;
+    drop(file);
+
+    if downloaded == 0 {
+        return Err("Downloaded yt-dlp binary was empty".to_string());
     }
 
     emit_progress(
-        &app_handle,
+        app_handle,
+        "yt-dlp",
+        97.0,
+        "downloading",
+        "Verifying SHA-256 checksum...",
+    );
+
+    let actual_sha = sha256_hex(&hasher.finalize());
+    let expected_sha = fetch_ytdlp_expected_sha256(asset_name).await?;
+    if actual_sha != expected_sha {
+        return Err(format!(
+            "yt-dlp checksum verification failed (expected {expected_sha}, got {actual_sha})"
+        ));
+    }
+
+    // On Unix, make executable before atomic swap
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(&tmp_path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            let _ = std::fs::set_permissions(&tmp_path, perms);
+        }
+    }
+
+    std::fs::rename(&tmp_path, &dest)
+        .map_err(|e| format!("Failed to install yt-dlp at {:?}: {}", dest, e))?;
+    tmp_guard.disarm();
+
+    emit_progress(
+        app_handle,
         "yt-dlp",
         100.0,
         "complete",
-        "yt-dlp downloaded successfully!",
+        "yt-dlp downloaded and verified!",
     );
 
     Ok(dest.to_string_lossy().to_string())
 }
 
-/// Download ffmpeg from a reliable source with progress events.
+/// Download ffmpeg from a reliable source with progress events, single-flight
+/// locking, RAII temp cleanup, and atomic staging.
 #[tauri::command]
 pub async fn download_ffmpeg(app_handle: AppHandle) -> Result<String, String> {
-    use crate::services::binary_resolver::get_app_bin_dir;
-
-    let bin_dir =
-        get_app_bin_dir().ok_or_else(|| "Cannot determine app data directory".to_string())?;
-
-    emit_progress(
-        &app_handle,
-        "ffmpeg",
-        0.0,
-        "downloading",
-        "Starting ffmpeg download...",
-    );
-
-    // Use a smaller, pre-built ffmpeg binary from GitHub
-    // yt-dlp provides a bundled ffmpeg build
-    #[cfg(windows)]
-    let url = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
-    #[cfg(not(windows))]
-    let url = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz";
-
-    let client = reqwest::Client::builder()
-        .user_agent("YT-Downloader-Tauri/1.0")
-        .timeout(std::time::Duration::from_secs(600))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Network error downloading ffmpeg: {}", e))?;
-
-    if !response.status().is_success() {
-        return Err(format!(
-            "ffmpeg download failed: HTTP {}",
-            response.status()
-        ));
-    }
-
-    let total = response.content_length().unwrap_or(0);
-    let archive_path = bin_dir.join(if cfg!(windows) {
-        "ffmpeg.zip"
-    } else {
-        "ffmpeg.tar.xz"
-    });
-
-    let mut stream = response.bytes_stream();
-    let mut file = std::fs::File::create(&archive_path).map_err(|e| e.to_string())?;
-    let mut downloaded: u64 = 0;
-
-    while let Some(chunk_result) = stream.next().await {
-        let chunk = chunk_result.map_err(|e| format!("Download interrupted: {}", e))?;
-        file.write_all(&chunk).map_err(|e| e.to_string())?;
-        downloaded += chunk.len() as u64;
-
-        if total > 0 {
-            let progress = (downloaded as f64 / total as f64) * 90.0; // 90% for download
-            let mb_done = downloaded as f64 / 1_048_576.0;
-            let mb_total = total as f64 / 1_048_576.0;
-            emit_progress(
-                &app_handle,
-                "ffmpeg",
-                progress,
-                "downloading",
-                &format!("{:.1} MB / {:.1} MB", mb_done, mb_total),
-            );
+    let _guard = FFMPEG_SETUP_LOCK.lock().await;
+    match download_ffmpeg_inner(&app_handle).await {
+        Ok(path) => Ok(path),
+        Err(err) => {
+            emit_progress(&app_handle, "ffmpeg", 0.0, "error", &err);
+            Err(err)
         }
     }
+}
 
-    emit_progress(
-        &app_handle,
-        "ffmpeg",
-        91.0,
-        "extracting",
-        "Extracting ffmpeg...",
-    );
-
-    // Extract ffmpeg.exe from the zip
-    #[cfg(windows)]
+async fn download_ffmpeg_inner(app_handle: &AppHandle) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
     {
-        extract_ffmpeg_windows(&archive_path, &bin_dir)?;
+        let _ = app_handle;
+        return Err(
+            "Automatic ffmpeg download is not supported on macOS. Please install ffmpeg via Homebrew (`brew install ffmpeg`) and restart."
+                .to_string(),
+        );
     }
-    #[cfg(unix)]
+
+    #[cfg(not(target_os = "macos"))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        extract_ffmpeg_unix(&archive_path, &bin_dir)?;
-        let ffmpeg_path = bin_dir.join("ffmpeg");
-        if let Ok(meta) = std::fs::metadata(&ffmpeg_path) {
-            let mut perms = meta.permissions();
-            perms.set_mode(0o755);
-            let _ = std::fs::set_permissions(&ffmpeg_path, perms);
+        use crate::services::binary_resolver::get_app_bin_dir;
+
+        let bin_dir =
+            get_app_bin_dir().ok_or_else(|| "Cannot determine app data directory".to_string())?;
+
+        emit_progress(
+            app_handle,
+            "ffmpeg",
+            0.0,
+            "downloading",
+            "Starting ffmpeg download...",
+        );
+
+        #[cfg(windows)]
+        let url = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
+        #[cfg(target_os = "linux")]
+        let url = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz";
+
+        let response = HTTP_CLIENT
+            .get(url)
+            .timeout(std::time::Duration::from_secs(600))
+            .send()
+            .await
+            .map_err(|e| format!("Network error downloading ffmpeg: {}", e))?;
+
+        if !response.status().is_success() {
+            return Err(format!(
+                "ffmpeg download failed: HTTP {}",
+                response.status()
+            ));
         }
+
+        let total = response.content_length().unwrap_or(0);
+        let archive_path = bin_dir.join(if cfg!(windows) {
+            "ffmpeg.zip.tmp"
+        } else {
+            "ffmpeg.tar.xz.tmp"
+        });
+        let _archive_guard = TempFileGuard::new(archive_path.clone());
+
+        let mut stream = response.bytes_stream();
+        let mut file = std::fs::File::create(&archive_path).map_err(|e| e.to_string())?;
+        let mut downloaded: u64 = 0;
+
+        while let Some(chunk_result) = stream.next().await {
+            let chunk = chunk_result.map_err(|e| format!("Download interrupted: {}", e))?;
+            file.write_all(&chunk).map_err(|e| e.to_string())?;
+            downloaded += chunk.len() as u64;
+
+            if total > 0 {
+                let progress = (downloaded as f64 / total as f64) * 90.0; // 90% for download
+                let mb_done = downloaded as f64 / 1_048_576.0;
+                let mb_total = total as f64 / 1_048_576.0;
+                emit_progress(
+                    app_handle,
+                    "ffmpeg",
+                    progress,
+                    "downloading",
+                    &format!("{:.1} MB / {:.1} MB", mb_done, mb_total),
+                );
+            }
+        }
+
+        file.flush().map_err(|e| format!("Flush error: {}", e))?;
+        drop(file);
+
+        if downloaded == 0 {
+            return Err("Downloaded ffmpeg archive was empty".to_string());
+        }
+
+        emit_progress(
+            app_handle,
+            "ffmpeg",
+            91.0,
+            "extracting",
+            "Extracting ffmpeg...",
+        );
+
+        #[cfg(windows)]
+        {
+            let archive = archive_path.clone();
+            let dir = bin_dir.clone();
+            tokio::task::spawn_blocking(move || extract_ffmpeg_windows(&archive, &dir))
+                .await
+                .map_err(|e| format!("Extraction task failed: {e}"))??;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let archive = archive_path.clone();
+            let dir = bin_dir.clone();
+            tokio::task::spawn_blocking(move || extract_ffmpeg_linux(&archive, &dir))
+                .await
+                .map_err(|e| format!("Extraction task failed: {e}"))??;
+        }
+
+        let binary_name = if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+        let ffmpeg_path = bin_dir.join(binary_name);
+
+        emit_progress(
+            app_handle,
+            "ffmpeg",
+            100.0,
+            "complete",
+            "ffmpeg downloaded successfully!",
+        );
+
+        Ok(ffmpeg_path.to_string_lossy().to_string())
     }
-
-    // Clean up archive
-    let _ = std::fs::remove_file(&archive_path);
-
-    let binary_name = if cfg!(windows) {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    };
-    let ffmpeg_path = bin_dir.join(binary_name);
-
-    emit_progress(
-        &app_handle,
-        "ffmpeg",
-        100.0,
-        "complete",
-        "ffmpeg downloaded successfully!",
-    );
-
-    Ok(ffmpeg_path.to_string_lossy().to_string())
 }
 
 #[cfg(windows)]
-fn extract_ffmpeg_windows(
-    archive_path: &std::path::Path,
-    dest_dir: &std::path::Path,
-) -> Result<(), String> {
+fn extract_ffmpeg_windows(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
     let file = std::fs::File::open(archive_path).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
 
-    // Extract both ffmpeg.exe AND ffprobe.exe — yt-dlp needs ffprobe to read
-    // durations when cutting (SponsorBlock segment removal, --force-keyframes).
+    let ffmpeg_tmp = dest_dir.join("ffmpeg.exe.tmp");
+    let ffprobe_tmp = dest_dir.join("ffprobe.exe.tmp");
+    let mut ffmpeg_guard = TempFileGuard::new(ffmpeg_tmp.clone());
+    let mut ffprobe_guard = TempFileGuard::new(ffprobe_tmp.clone());
+
     let mut got_ffmpeg = false;
     let mut got_ffprobe = false;
 
@@ -291,49 +454,54 @@ fn extract_ffmpeg_windows(
         let name = entry.name().to_string();
 
         let target = if name.ends_with("/bin/ffmpeg.exe") || name.ends_with("\\bin\\ffmpeg.exe") {
-            Some(("ffmpeg.exe", &mut got_ffmpeg))
+            Some((&ffmpeg_tmp, &mut got_ffmpeg))
         } else if name.ends_with("/bin/ffprobe.exe") || name.ends_with("\\bin\\ffprobe.exe") {
-            Some(("ffprobe.exe", &mut got_ffprobe))
+            Some((&ffprobe_tmp, &mut got_ffprobe))
         } else {
             None
         };
 
-        if let Some((out_name, flag)) = target {
-            let dest = dest_dir.join(out_name);
-            let mut out = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
+        if let Some((tmp_dest, flag)) = target {
+            let mut out = std::fs::File::create(tmp_dest).map_err(|e| e.to_string())?;
             std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
             *flag = true;
             if got_ffmpeg && got_ffprobe {
-                return Ok(());
+                break;
             }
         }
     }
 
-    if got_ffmpeg {
-        // ffmpeg present but ffprobe missing — cutting features will fail, but
-        // plain downloads still work. Surface as an error so setup can retry.
-        Err(
-            "ffprobe.exe not found in the archive. The archive structure may have changed."
-                .to_string(),
-        )
-    } else {
-        Err(
+    if !got_ffmpeg {
+        return Err(
             "ffmpeg.exe not found in the archive. The archive structure may have changed."
                 .to_string(),
-        )
+        );
     }
+    if !got_ffprobe {
+        return Err(
+            "ffprobe.exe not found in the archive. The archive structure may have changed."
+                .to_string(),
+        );
+    }
+
+    std::fs::rename(&ffmpeg_tmp, dest_dir.join("ffmpeg.exe")).map_err(|e| e.to_string())?;
+    ffmpeg_guard.disarm();
+    std::fs::rename(&ffprobe_tmp, dest_dir.join("ffprobe.exe")).map_err(|e| e.to_string())?;
+    ffprobe_guard.disarm();
+    Ok(())
 }
 
-#[cfg(unix)]
-fn extract_ffmpeg_unix(
-    archive_path: &std::path::Path,
-    dest_dir: &std::path::Path,
-) -> Result<(), String> {
+#[cfg(target_os = "linux")]
+fn extract_ffmpeg_linux(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
 
-    // Extract ffmpeg AND ffprobe — yt-dlp needs ffprobe to read durations when
-    // cutting (SponsorBlock segment removal, --force-keyframes).
-    for bin in ["ffmpeg", "ffprobe"] {
+    let ffmpeg_tmp = dest_dir.join("ffmpeg.tmp");
+    let ffprobe_tmp = dest_dir.join("ffprobe.tmp");
+    let mut ffmpeg_guard = TempFileGuard::new(ffmpeg_tmp.clone());
+    let mut ffprobe_guard = TempFileGuard::new(ffprobe_tmp.clone());
+
+    for (bin, tmp_dest) in [("ffmpeg", &ffmpeg_tmp), ("ffprobe", &ffprobe_tmp)] {
         let output = std::process::Command::new("tar")
             .args([
                 "-xf",
@@ -352,14 +520,64 @@ fn extract_ffmpeg_unix(
             ));
         }
 
-        let dest = dest_dir.join(bin);
-        std::fs::write(&dest, &output.stdout).map_err(|e| e.to_string())?;
-        if let Ok(meta) = std::fs::metadata(&dest) {
+        std::fs::write(tmp_dest, &output.stdout).map_err(|e| e.to_string())?;
+        if let Ok(meta) = std::fs::metadata(tmp_dest) {
             let mut perms = meta.permissions();
             perms.set_mode(0o755);
-            let _ = std::fs::set_permissions(&dest, perms);
+            let _ = std::fs::set_permissions(tmp_dest, perms);
         }
     }
 
+    std::fs::rename(&ffmpeg_tmp, dest_dir.join("ffmpeg")).map_err(|e| e.to_string())?;
+    ffmpeg_guard.disarm();
+    std::fs::rename(&ffprobe_tmp, dest_dir.join("ffprobe")).map_err(|e| e.to_string())?;
+    ffprobe_guard.disarm();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn parse_sha256_sums_matches_exact_asset() {
+        let manifest = "\
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  yt-dlp
+fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *yt-dlp.exe
+ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789  yt-dlp_macos
+";
+        assert_eq!(
+            parse_sha256_sums(manifest, "yt-dlp.exe").as_deref(),
+            Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
+        );
+        assert_eq!(
+            parse_sha256_sums(manifest, "yt-dlp_macos").as_deref(),
+            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+        );
+        assert!(parse_sha256_sums(manifest, "yt-dlp_missing").is_none());
+    }
+
+    #[test]
+    fn temp_file_guard_cleans_up_unless_disarmed() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("ytdl_guard_test_{nanos}.tmp"));
+        std::fs::write(&tmp, b"partial").unwrap();
+
+        {
+            let _guard = TempFileGuard::new(tmp.clone());
+        }
+        assert!(!tmp.exists());
+
+        std::fs::write(&tmp, b"kept").unwrap();
+        {
+            let mut guard = TempFileGuard::new(tmp.clone());
+            guard.disarm();
+        }
+        assert!(tmp.exists());
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
