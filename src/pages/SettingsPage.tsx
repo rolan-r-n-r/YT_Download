@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box, Container, Typography, TextField, Slider,
   FormLabel, Switch, FormControlLabel, Select, MenuItem, FormControl,
-  CircularProgress, InputAdornment, IconButton,
+  CircularProgress, InputAdornment, IconButton, ToggleButtonGroup, ToggleButton,
 } from '@mui/material';
+import type { Theme } from '@mui/material';
 import {
   FolderOpen as FolderIcon,
   CheckCircle as OkIcon,
@@ -12,13 +13,51 @@ import {
   Description as FileIcon,
   Clear as ClearIcon,
   OpenInNew as ExternalLinkIcon,
+  DarkMode as DarkModeIcon,
+  LightMode as LightModeIcon,
+  SettingsBrightness as SystemModeIcon,
 } from '@mui/icons-material';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { useSettings } from '../hooks/useSettings';
 import { checkBinaries, selectFolder, selectCookieFile } from '../services/tauriApi';
 import { notify } from '../services/notifications';
-import type { BinaryStatus } from '../types/settings';
+import type { BinaryStatus, CookieBrowser, ThemeMode } from '../types/settings';
+import { extractErrorMessage } from '../utils/errors';
+import { SKETCH_BLUE, SKETCH_INPUT_SX, SKETCH_RADIUS } from '../utils/sketchStyles';
 import toast from 'react-hot-toast';
+
+const RETENTION_OPTIONS = [
+  { value: 7, label: '7 days' },
+  { value: 30, label: '30 days (default)' },
+  { value: 90, label: '90 days' },
+  { value: 0, label: 'Forever (never auto-delete)' },
+];
+
+const SETTINGS_SELECT_SX = {
+  fontFamily: 'Patrick Hand',
+  fontSize: '1rem',
+  bgcolor: 'transparent',
+  '& .MuiOutlinedInput-notchedOutline': {
+    borderColor: 'text.primary',
+    borderWidth: 2,
+    borderRadius: SKETCH_RADIUS,
+  },
+  '&:hover .MuiOutlinedInput-notchedOutline': { borderColor: 'primary.main' },
+  '&.Mui-focused .MuiOutlinedInput-notchedOutline': { borderColor: 'primary.main', borderWidth: 3 },
+  '& .MuiSelect-select': { fontFamily: 'Patrick Hand' },
+};
+
+const SETTINGS_SELECT_MENU_PROPS = {
+  PaperProps: {
+    sx: (theme: Theme) => ({
+      bgcolor: theme.palette.mode === 'dark' ? '#1c1917' : '#fdfbf7',
+      border: '2px solid',
+      borderColor: 'text.primary',
+      borderRadius: 2,
+      '& .MuiMenuItem-root': { fontFamily: 'Patrick Hand', fontSize: '1rem' },
+    }),
+  },
+};
 
 const SettingsPage: React.FC = () => {
   const { settings, save } = useSettings();
@@ -27,7 +66,22 @@ const SettingsPage: React.FC = () => {
   const [checkingBinaries, setCheckingBinaries] = useState(false);
   const [saving, setSaving] = useState(false);
 
-  useEffect(() => { setLocal(settings); }, [settings]);
+  const isDirty = useMemo(
+    () => JSON.stringify(local) !== JSON.stringify(settings),
+    [local, settings]
+  );
+
+  // Sync store updates only when user has no unsaved local edits.
+  const prevSettingsRef = useRef(settings);
+  useEffect(() => {
+    const prev = prevSettingsRef.current;
+    if (prev === settings) return;
+    const hadUnsavedEdits = JSON.stringify(local) !== JSON.stringify(prev);
+    prevSettingsRef.current = settings;
+    if (!hadUnsavedEdits) {
+      setLocal(settings);
+    }
+  }, [settings, local]);
 
   const handleCheckBinaries = async () => {
     setCheckingBinaries(true);
@@ -69,19 +123,41 @@ const SettingsPage: React.FC = () => {
     try {
       await save(local);
       toast.success('Settings saved!');
-    } catch {
-      toast.error('Failed to save settings');
+    } catch (err) {
+      toast.error(extractErrorMessage(err, 'Failed to save settings'));
     } finally {
       setSaving(false);
     }
   };
 
+  const handleSaveRef = useRef(handleSave);
+  handleSaveRef.current = handleSave;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void handleSaveRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const handleThemeChange = (_: React.MouseEvent<HTMLElement>, next: ThemeMode | null) => {
+    if (!next || next === local.theme) return;
+    setLocal((p) => ({ ...p, theme: next }));
+    void save({ theme: next }).catch((err) => {
+      toast.error(extractErrorMessage(err, 'Failed to save theme'));
+    });
+  };
+
   const sectionTitle = (title: string) => (
     <Typography
       variant="caption"
-      color="text.disabled"
+      color="text.secondary"
       fontWeight={700}
-      sx={{ textTransform: 'uppercase', fontSize: '0.68rem', letterSpacing: '0.1em' }}
+      sx={{ textTransform: 'uppercase', fontSize: '0.72rem', letterSpacing: '0.1em' }}
     >
       {title}
     </Typography>
@@ -118,7 +194,7 @@ const SettingsPage: React.FC = () => {
         <Typography variant="caption" fontWeight={700} color="text.primary" display="block">
           {name}
         </Typography>
-        <Typography variant="caption" color="text.disabled" fontSize="0.7rem" sx={{ wordBreak: 'break-all' }}>
+        <Typography variant="caption" color="text.secondary" fontSize="0.72rem" sx={{ wordBreak: 'break-all' }}>
           {found ? (version || 'found') : 'Not found — will be downloaded on first use'}
         </Typography>
       </Box>
@@ -136,6 +212,58 @@ const SettingsPage: React.FC = () => {
 
       <Box display="flex" flexDirection="column" gap={4}>
 
+        {/* Appearance */}
+        <Box>
+          {sectionTitle('Appearance')}
+          <Box className="wobbly-card" sx={{ mt: 1.5, p: 2.5, transform: 'rotate(-0.3deg)' }}>
+            <FormLabel sx={{ fontSize: '1rem', color: 'text.primary', display: 'block', mb: 1, fontFamily: 'Patrick Hand', fontWeight: 600 }}>
+              Theme
+            </FormLabel>
+            <ToggleButtonGroup
+              value={local.theme ?? 'dark'}
+              exclusive
+              fullWidth
+              aria-label="Theme mode"
+              onChange={handleThemeChange}
+              sx={{
+                bgcolor: 'transparent',
+                border: '2px solid',
+                borderColor: 'text.primary',
+                borderRadius: SKETCH_RADIUS,
+                p: 0.5,
+                gap: 0.5,
+                '& .MuiToggleButton-root': {
+                  border: 0,
+                  borderRadius: `${SKETCH_RADIUS} !important`,
+                  color: 'text.secondary',
+                  fontFamily: 'Patrick Hand',
+                  textTransform: 'none',
+                  fontWeight: 600,
+                  fontSize: '0.95rem',
+                  py: 0.75,
+                  gap: 0.75,
+                  '&.Mui-selected': {
+                    bgcolor: 'primary.main',
+                    color: '#fff',
+                    boxShadow: '2px 2px 0 0 rgba(0,0,0,0.8)',
+                    '&:hover': { bgcolor: 'primary.main' },
+                  },
+                },
+              }}
+            >
+              <ToggleButton value="system">
+                <SystemModeIcon fontSize="small" /> System
+              </ToggleButton>
+              <ToggleButton value="dark">
+                <DarkModeIcon fontSize="small" /> Dark
+              </ToggleButton>
+              <ToggleButton value="light">
+                <LightModeIcon fontSize="small" /> Light
+              </ToggleButton>
+            </ToggleButtonGroup>
+          </Box>
+        </Box>
+
         {/* Downloads */}
         <Box>
           {sectionTitle('Downloads')}
@@ -147,13 +275,30 @@ const SettingsPage: React.FC = () => {
             <TextField
               fullWidth
               size="small"
-              value={local.downloadDir || 'Default: ~/Downloads'}
+              value={local.downloadDir ?? ''}
               onChange={(e) => setLocal((p) => ({ ...p, downloadDir: e.target.value }))}
-              placeholder="~/Downloads"
+              placeholder="Default: ~/Downloads"
               InputProps={{
                 endAdornment: (
                   <InputAdornment position="end">
-                    <IconButton size="small" onClick={handleBrowseFolder} sx={{ color: 'text.secondary' }}>
+                    {local.downloadDir ? (
+                      <IconButton
+                        size="small"
+                        aria-label="Reset download folder to default"
+                        onClick={() => setLocal((p) => ({ ...p, downloadDir: '' }))}
+                        sx={{ color: 'text.secondary' }}
+                        title="Reset to default"
+                      >
+                        <ClearIcon fontSize="small" />
+                      </IconButton>
+                    ) : null}
+                    <IconButton
+                      size="small"
+                      aria-label="Browse download folder"
+                      onClick={handleBrowseFolder}
+                      sx={{ color: 'text.secondary' }}
+                      title="Choose folder"
+                    >
                       <FolderIcon fontSize="small" />
                     </IconButton>
                   </InputAdornment>
@@ -231,31 +376,9 @@ const SettingsPage: React.FC = () => {
               <FormControl fullWidth size="small">
                 <Select
                   value={local.cookieBrowser ?? 'none'}
-                  onChange={(e) => setLocal((p) => ({ ...p, cookieBrowser: e.target.value as any }))}
-                  sx={{
-                    fontFamily: 'Patrick Hand',
-                    fontSize: '1rem',
-                    bgcolor: 'transparent',
-                    '& .MuiOutlinedInput-notchedOutline': {
-                      borderColor: 'text.primary',
-                      borderWidth: 2,
-                      borderRadius: '255px 15px 225px 15px/15px 225px 15px 255px',
-                    },
-                    '&:hover .MuiOutlinedInput-notchedOutline': { borderColor: 'primary.main' },
-                    '&.Mui-focused .MuiOutlinedInput-notchedOutline': { borderColor: 'primary.main', borderWidth: 3 },
-                    '& .MuiSelect-select': { fontFamily: 'Patrick Hand' },
-                  }}
-                  MenuProps={{
-                    PaperProps: {
-                      sx: (theme) => ({
-                        bgcolor: theme.palette.mode === 'dark' ? '#1c1917' : '#fdfbf7',
-                        border: '2px solid',
-                        borderColor: 'text.primary',
-                        borderRadius: 2,
-                        '& .MuiMenuItem-root': { fontFamily: 'Patrick Hand', fontSize: '1rem' },
-                      }),
-                    },
-                  }}
+                  onChange={(e) => setLocal((p) => ({ ...p, cookieBrowser: e.target.value as CookieBrowser }))}
+                  sx={SETTINGS_SELECT_SX}
+                  MenuProps={SETTINGS_SELECT_MENU_PROPS}
                 >
                   {[
                     { value: 'none',    label: '🚫 None (public videos only)' },
@@ -291,11 +414,11 @@ const SettingsPage: React.FC = () => {
                   endAdornment: (
                     <InputAdornment position="end">
                       {local.cookieFile ? (
-                        <IconButton size="small" onClick={() => setLocal((p) => ({ ...p, cookieFile: '' }))} sx={{ color: 'text.secondary' }} title="Clear">
+                        <IconButton size="small" aria-label="Clear cookies file" onClick={() => setLocal((p) => ({ ...p, cookieFile: '' }))} sx={{ color: 'text.secondary' }} title="Clear">
                           <ClearIcon fontSize="small" />
                         </IconButton>
                       ) : null}
-                      <IconButton size="small" onClick={handleBrowseCookieFile} sx={{ color: 'text.secondary' }} title="Choose cookies.txt">
+                      <IconButton size="small" aria-label="Choose cookies.txt file" onClick={handleBrowseCookieFile} sx={{ color: 'text.secondary' }} title="Choose cookies.txt">
                         <FileIcon fontSize="small" />
                       </IconButton>
                     </InputAdornment>
@@ -327,6 +450,7 @@ const SettingsPage: React.FC = () => {
                 </Typography>
                 <IconButton
                   size="small"
+                  aria-label="Get cookies.txt browser extension"
                   onClick={openCookieExtension}
                   sx={{
                     mt: 1, px: 1.5, py: 0.5, borderRadius: '255px 15px 225px 15px/15px 225px 15px 255px',
@@ -370,6 +494,31 @@ const SettingsPage: React.FC = () => {
               }
               label={<Typography variant="body2" color="text.primary" sx={{ fontFamily: 'Patrick Hand', fontSize: '1.1rem' }}>Keep download history</Typography>}
             />
+            <Box mt={1.5}>
+              <FormLabel sx={{ fontSize: '1rem', color: local.keepHistory ? 'text.primary' : 'text.disabled', display: 'block', mb: 0.75, fontFamily: 'Patrick Hand', fontWeight: 600 }}>
+                History Retention
+              </FormLabel>
+              <FormControl fullWidth size="small" disabled={!local.keepHistory}>
+                <Select
+                  inputProps={{ 'aria-label': 'History retention' }}
+                  value={local.historyRetentionDays ?? 30}
+                  onChange={(e) =>
+                    setLocal((p) => ({ ...p, historyRetentionDays: Number(e.target.value) }))
+                  }
+                  sx={SETTINGS_SELECT_SX}
+                  MenuProps={SETTINGS_SELECT_MENU_PROPS}
+                >
+                  {RETENTION_OPTIONS.map((opt) => (
+                    <MenuItem key={opt.value} value={opt.value}>{opt.label}</MenuItem>
+                  ))}
+                  {!RETENTION_OPTIONS.some((opt) => opt.value === (local.historyRetentionDays ?? 30)) && (
+                    <MenuItem value={local.historyRetentionDays}>
+                      {local.historyRetentionDays} days
+                    </MenuItem>
+                  )}
+                </Select>
+              </FormControl>
+            </Box>
           </Box>
         </Box>
 
@@ -379,7 +528,7 @@ const SettingsPage: React.FC = () => {
           <Box className="wobbly-card" sx={{ mt: 1.5, p: 2.5 }}>
             <Box display="flex" alignItems="center" justifyContent="space-between" mb={2}>
               <Typography variant="body2" color="text.primary" sx={{ fontFamily: 'Patrick Hand', fontSize: '1.1rem', fontWeight: 600 }}>Binary Status</Typography>
-              <IconButton size="small" onClick={handleCheckBinaries} disabled={checkingBinaries}
+              <IconButton size="small" aria-label="Refresh binary status" onClick={handleCheckBinaries} disabled={checkingBinaries}
                 sx={{ color: 'text.secondary' }}>
                 {checkingBinaries ? <CircularProgress size={16} /> : <RefreshIcon fontSize="small" />}
               </IconButton>
@@ -392,7 +541,7 @@ const SettingsPage: React.FC = () => {
               </Box>
             ) : (
               <Box display="flex" alignItems="center" justifyContent="center" py={2}>
-                <CircularProgress size={24} sx={{ color: '#3B82F6' }} />
+                <CircularProgress size={24} sx={{ color: SKETCH_BLUE }} />
               </Box>
             )}
 
@@ -444,17 +593,7 @@ const SettingsPage: React.FC = () => {
                     value={local[key]}
                     onChange={(e) => setLocal((p) => ({ ...p, [key]: e.target.value }))}
                     placeholder={placeholder}
-                    sx={{
-                      '& .MuiOutlinedInput-root': {
-                        bgcolor: 'transparent', fontSize: '1rem', fontFamily: 'Patrick Hand',
-                        '& fieldset': { 
-                          borderColor: 'text.primary', borderWidth: 2, borderStyle: 'solid',
-                          borderRadius: '255px 15px 225px 15px/15px 225px 15px 255px',
-                        },
-                        '&:hover fieldset': { borderColor: 'primary.main' },
-                        '&.Mui-focused fieldset': { borderColor: 'primary.main', borderWidth: 3 },
-                      },
-                    }}
+                    sx={SKETCH_INPUT_SX}
                   />
                 </Box>
               ))}
@@ -463,6 +602,21 @@ const SettingsPage: React.FC = () => {
         </Box>
 
         {/* Save */}
+        {isDirty && (
+          <Typography
+            variant="caption"
+            sx={{
+              display: 'block',
+              textAlign: 'center',
+              color: '#F59E0B',
+              fontFamily: 'Patrick Hand',
+              fontSize: '0.95rem',
+              mt: 1,
+            }}
+          >
+            You have unsaved changes
+          </Typography>
+        )}
         <Box
           component="button"
           className="sketch-button"
@@ -471,7 +625,7 @@ const SettingsPage: React.FC = () => {
           sx={{
             py: 1.5,
             width: '100%',
-            mt: 2,
+            mt: isDirty ? 1 : 2,
           }}
         >
           {saving ? 'Saving…' : 'Save Settings'}

@@ -1,4 +1,5 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
+import type { Theme } from '@mui/material';
 import {
   Box,
   Typography,
@@ -23,6 +24,7 @@ import {
   Block as SponsorIcon,
 } from '@mui/icons-material';
 import type { VideoInfo, SubtitleOptions, SubtitleTrack } from '../../types/video';
+import { estimateQualitySize, formatFileSize } from '../../utils/formatters';
 import type {
   AdvancedOptions,
   VideoCodec,
@@ -73,6 +75,7 @@ const SPONSORBLOCK_CATEGORIES: { value: SponsorBlockCategory; label: string }[] 
 ];
 
 const qualityLabelMap: Record<string, string> = {
+  best: 'Best',
   '4320p': '8K',
   '2160p': '4K',
   '1440p': '2K',
@@ -96,9 +99,9 @@ const FormatSelector: React.FC<FormatSelectorProps> = ({
   setAdvanced,
   disabled,
 }) => {
-  const [subtitleMode, setSubtitleMode] = useState<SubtitleMode>('off');
   const [sponsorOpen, setSponsorOpen] = useState(false);
 
+  const subtitleMode: SubtitleMode = subtitleOptions.enabled ? subtitleOptions.mode : 'off';
   const activeAudioFormat = AUDIO_FORMATS.find((f) => f.value === advanced.audioFormat);
   const isLossless = activeAudioFormat?.lossless ?? false;
 
@@ -111,10 +114,18 @@ const FormatSelector: React.FC<FormatSelectorProps> = ({
         : [...advanced.sponsorblockCategories, cat],
     });
   };
-  const qualities = videoInfo.availableQualities.map((q) => ({
-    label: qualityLabelMap[q] || q,
-    value: q,
-  }));
+  const qualities = useMemo(
+    () =>
+      videoInfo.availableQualities.map((q) => {
+        const estimatedBytes = estimateQualitySize(videoInfo.formats, q, advanced.videoCodec);
+        return {
+          label: qualityLabelMap[q] || q,
+          value: q,
+          sizeLabel: estimatedBytes ? `~${formatFileSize(estimatedBytes)}` : null,
+        };
+      }),
+    [videoInfo.availableQualities, videoInfo.formats, advanced.videoCodec]
+  );
 
   // Subtitle languages are already in videoInfo — derive them instead of
   // re-fetching (avoids a second full yt-dlp subprocess). Manual tracks first,
@@ -134,10 +145,21 @@ const FormatSelector: React.FC<FormatSelectorProps> = ({
     return merged.length ? merged : [{ code: 'en', name: 'English' }];
   }, [videoInfo.subtitles, videoInfo.automaticCaptions]);
 
+  const validSubtitleLang = subtitleLangs.some((l) => l.code === subtitleOptions.language)
+    ? subtitleOptions.language
+    : subtitleLangs.some((l) => l.code === 'en')
+    ? 'en'
+    : subtitleLangs[0]?.code ?? 'en';
+
+  useEffect(() => {
+    if (subtitleOptions.language !== validSubtitleLang) {
+      setSubtitleOptions({ ...subtitleOptions, language: validSubtitleLang });
+    }
+  }, [validSubtitleLang, subtitleOptions, setSubtitleOptions]);
+
   const handleSubtitleModeChange = (_: unknown, mode: string | null) => {
     if (!mode) return;
     const m = mode as SubtitleMode;
-    setSubtitleMode(m);
     setSubtitleOptions({
       ...subtitleOptions,
       enabled: m !== 'off',
@@ -201,24 +223,35 @@ const FormatSelector: React.FC<FormatSelectorProps> = ({
 
   const selectMenuProps = {
     PaperProps: {
-      sx: {
-        bgcolor: '#1e1e28',
-        border: '2px solid',
-        borderColor: 'text.primary',
-        borderRadius: '12px',
-        boxShadow: '4px 4px 0 0 rgba(0,0,0,0.8)',
-        maxHeight: 280,
-        '& .MuiMenuItem-root': {
-          fontFamily: 'Patrick Hand',
-          fontSize: '1rem',
-          color: '#fdfbf7',
-          '&:hover': { bgcolor: 'rgba(255,255,255,0.08)' },
-          '&.Mui-selected': { bgcolor: 'rgba(255,77,77,0.2)' },
-          '&.Mui-selected:hover': { bgcolor: 'rgba(255,77,77,0.3)' },
-        },
-        '& .MuiList-root': { py: 0.5 },
+      sx: (theme: Theme) => {
+        const isDark = theme.palette.mode === 'dark';
+        return {
+          bgcolor: isDark ? '#1e1e28' : '#fdfbf7',
+          color: theme.palette.text.primary,
+          border: '2px solid',
+          borderColor: 'text.primary',
+          borderRadius: '12px',
+          boxShadow: isDark
+            ? '4px 4px 0 0 rgba(0,0,0,0.8)'
+            : '4px 4px 0 0 rgba(45,45,45,0.85)',
+          maxHeight: 280,
+          '& .MuiMenuItem-root': {
+            fontFamily: 'Patrick Hand',
+            fontSize: '1rem',
+            color: theme.palette.text.primary,
+            '&:hover': {
+              bgcolor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.05)',
+            },
+            '&.Mui-selected': { bgcolor: 'rgba(255,77,77,0.2)' },
+            '&.Mui-selected:hover': { bgcolor: 'rgba(255,77,77,0.3)' },
+          },
+          '& .MuiList-root': { py: 0.5 },
+        };
       },
     },
+    disablePortal: false,
+    anchorOrigin: { vertical: 'bottom' as const, horizontal: 'left' as const },
+    transformOrigin: { vertical: 'top' as const, horizontal: 'left' as const },
   };
 
   return (
@@ -231,7 +264,14 @@ const FormatSelector: React.FC<FormatSelectorProps> = ({
           exclusive
           fullWidth
           disabled={disabled}
-          onChange={(_, v) => { if (v) { setAudioOnly(v === 'audio'); if (v === 'audio') setSubtitleMode('off'); } }}
+          onChange={(_, v) => {
+            if (!v) return;
+            const isAudio = v === 'audio';
+            setAudioOnly(isAudio);
+            if (isAudio && subtitleOptions.enabled) {
+              setSubtitleOptions({ ...subtitleOptions, enabled: false });
+            }
+          }}
           sx={toggleGroupSx}
         >
           <ToggleButton value="video">
@@ -260,6 +300,10 @@ const FormatSelector: React.FC<FormatSelectorProps> = ({
                     fontFamily: 'Patrick Hand',
                     fontSize: '1rem',
                     fontWeight: 600,
+                    lineHeight: 1.2,
+                    py: 0.75,
+                    display: 'flex',
+                    flexDirection: 'column',
                     border: '2px solid',
                     borderColor: quality === q.value ? 'primary.main' : 'text.primary',
                     bgcolor: quality === q.value ? 'primary.main' : 'transparent',
@@ -276,7 +320,20 @@ const FormatSelector: React.FC<FormatSelectorProps> = ({
                     },
                   }}
                 >
-                  {q.label}
+                  <span>{q.label}</span>
+                  {q.sizeLabel && (
+                    <Box
+                      component="span"
+                      sx={{
+                        fontSize: '0.72rem',
+                        fontWeight: 400,
+                        opacity: quality === q.value ? 0.92 : 0.72,
+                        mt: 0.15,
+                      }}
+                    >
+                      {q.sizeLabel}
+                    </Box>
+                  )}
                 </Button>
               </Grid>
             ))}
@@ -388,51 +445,17 @@ const FormatSelector: React.FC<FormatSelectorProps> = ({
             <ToggleButton value="sidecar">Sidecar (.srt)</ToggleButton>
           </ToggleButtonGroup>
 
-          <Collapse in={subtitleMode !== 'off'} timeout={220}>
+          <Collapse in={subtitleMode !== 'off'} timeout={220} unmountOnExit>
             <Box mt={1.5} display="flex" gap={1.5} alignItems="center" flexWrap="wrap">
               <FormControl size="small" sx={{ minWidth: 180, flex: 1 }}>
                 <Select
-                  value={subtitleOptions.language}
+                  value={validSubtitleLang}
                   onChange={(e) =>
                     setSubtitleOptions({ ...subtitleOptions, language: e.target.value })
                   }
                   disabled={disabled}
-                  sx={{
-                    bgcolor: 'transparent',
-                    border: '2px solid',
-                    borderColor: 'text.primary',
-                    borderRadius: '255px 15px 225px 15px/15px 225px 15px 255px',
-                    fontFamily: 'Patrick Hand',
-                    fontSize: '1rem',
-                    '& .MuiOutlinedInput-notchedOutline': { border: 'none' },
-                    '& .MuiSvgIcon-root': { color: 'text.primary' },
-                  }}
-                  MenuProps={{
-                    PaperProps: {
-                      sx: {
-                        // Explicit hex so the popup is never transparent in dark mode
-                        bgcolor: '#1e1e28',
-                        border: '2px solid',
-                        borderColor: 'text.primary',
-                        borderRadius: '12px',
-                        boxShadow: '4px 4px 0 0 rgba(0,0,0,0.8)',
-                        maxHeight: 280,
-                        '& .MuiMenuItem-root': {
-                          fontFamily: 'Patrick Hand',
-                          fontSize: '1rem',
-                          color: '#fdfbf7',
-                          '&:hover': { bgcolor: 'rgba(255,255,255,0.08)' },
-                          '&.Mui-selected': { bgcolor: 'rgba(255,77,77,0.2)' },
-                          '&.Mui-selected:hover': { bgcolor: 'rgba(255,77,77,0.3)' },
-                        },
-                        '& .MuiList-root': { py: 0.5 },
-                      },
-                    },
-                    // Keep popup within the window
-                    disablePortal: false,
-                    anchorOrigin: { vertical: 'bottom', horizontal: 'left' },
-                    transformOrigin: { vertical: 'top', horizontal: 'left' },
-                  }}
+                  sx={selectSx}
+                  MenuProps={selectMenuProps}
                 >
                   {subtitleLangs.length === 0 && <MenuItem value="en">English (en)</MenuItem>}
                   {subtitleLangs.map((lang) => (
@@ -502,7 +525,7 @@ const FormatSelector: React.FC<FormatSelectorProps> = ({
           <ToggleButton value="on" onClick={() => setSponsorOpen(true)}>Remove segments</ToggleButton>
         </ToggleButtonGroup>
 
-        <Collapse in={advanced.sponsorblockCategories.length > 0 && sponsorOpen} timeout={220}>
+        <Collapse in={advanced.sponsorblockCategories.length > 0 && sponsorOpen} timeout={220} unmountOnExit>
           <Box mt={1.5} display="flex" flexDirection="column" gap={0.25}>
             {SPONSORBLOCK_CATEGORIES.map((cat) => (
               <FormControlLabel

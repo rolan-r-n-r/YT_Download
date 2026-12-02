@@ -1,22 +1,52 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState, useRef } from 'react';
 import {
   Box, Container, Typography, TextField, InputAdornment,
-  IconButton, CircularProgress, Checkbox, Button, Chip,
+  IconButton, CircularProgress, Checkbox, Chip,
 } from '@mui/material';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import { measureNonZeroElement, observeNonZeroRect } from '../utils/virtualizer';
 import { Link as LinkIcon, Clear as ClearIcon, ContentPaste as PasteIcon, Add as AddIcon } from '@mui/icons-material';
-import { motion, AnimatePresence } from 'framer-motion';
-import { getPlaylistInfo, startDownload } from '../services/tauriApi';
+import { getPlaylistInfo } from '../services/tauriApi';
+import { enqueueDownloadJob } from '../hooks/useDownload';
 import { useQueueStore } from '../store/queueStore';
+import FormatSelector from '../components/downloader/FormatSelector';
 import { isValidUrl } from '../utils/validators';
 import { formatDuration, truncate } from '../utils/formatters';
-import type { PlaylistInfo } from '../types/video';
-import type { DownloadJob } from '../types/download';
-import { DEFAULT_ADVANCED_OPTIONS } from '../types/download';
+import { extractErrorMessage } from '../utils/errors';
+import type { PlaylistInfo, SubtitleOptions, VideoInfo } from '../types/video';
+import {
+  DEFAULT_ADVANCED_OPTIONS,
+  DEFAULT_SUBTITLE_OPTIONS,
+  type AdvancedOptions,
+} from '../types/download';
 import toast from 'react-hot-toast';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
+
+/** Preset option descriptors shared with FormatSelector for playlist batch downloads. */
+const PLAYLIST_FORMAT_INFO: VideoInfo = {
+  videoId: 'playlist',
+  title: 'Playlist Options',
+  uploader: '',
+  duration: 0,
+  thumbnail: '',
+  description: '',
+  formats: [],
+  availableQualities: ['best', '2160p', '1440p', '1080p', '720p', '480p', '360p'],
+  subtitles: {
+    en: [{ ext: 'vtt', name: 'English' }],
+    es: [{ ext: 'vtt', name: 'Spanish' }],
+    fr: [{ ext: 'vtt', name: 'French' }],
+    de: [{ ext: 'vtt', name: 'German' }],
+    ja: [{ ext: 'vtt', name: 'Japanese' }],
+    hi: [{ ext: 'vtt', name: 'Hindi' }],
+    all: [{ ext: 'vtt', name: 'All Languages' }],
+  },
+  automaticCaptions: {},
+};
 
 const PlaylistPage: React.FC = () => {
   const navigate = useNavigate();
+  const location = useLocation();
   const addJob = useQueueStore((s) => s.addJob);
 
   const [url, setUrl] = useState('');
@@ -27,34 +57,61 @@ const PlaylistPage: React.FC = () => {
   // video ids, which would collapse in a Set<string> and break selection.
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [audioOnly, setAudioOnly] = useState(false);
-  const [quality, setQuality] = useState('720p');
+  const [quality, setQuality] = useState('1080p');
+  const [subtitleOptions, setSubtitleOptions] = useState<SubtitleOptions>(DEFAULT_SUBTITLE_OPTIONS);
+  const [advanced, setAdvanced] = useState<AdvancedOptions>(DEFAULT_ADVANCED_OPTIONS);
   const [isQueuing, setIsQueuing] = useState(false);
+  const requestIdRef = useRef(0);
+  const listParentRef = useRef<HTMLDivElement>(null);
 
-  const handleFetch = async () => {
-    const trimmed = url.trim();
+  const entryCount = playlistInfo?.entries.length ?? 0;
+  const rowVirtualizer = useVirtualizer({
+    count: entryCount,
+    getScrollElement: () => listParentRef.current,
+    estimateSize: () => 52,
+    overscan: 8,
+    initialRect: { width: 700, height: 400 },
+    observeElementRect: observeNonZeroRect,
+    measureElement: measureNonZeroElement,
+  });
+
+  const handleFetch = useCallback(async (overrideUrl?: string) => {
+    const trimmed = (overrideUrl ?? url).trim();
     if (!trimmed || !isValidUrl(trimmed)) {
       setFetchError('Please enter a valid playlist URL');
       return;
     }
+    const reqId = ++requestIdRef.current;
     setIsFetching(true);
     setFetchError(null);
     setPlaylistInfo(null);
     setSelected(new Set());
     try {
       const info = await getPlaylistInfo(trimmed);
+      if (reqId !== requestIdRef.current) return;
       setPlaylistInfo(info);
       // Select all by default
       setSelected(new Set(info.entries.map((_, i) => i)));
     } catch (err) {
-      // Tauri commands return Err(String) as a raw string rejection, not an Error object
-      const msg = typeof err === 'string'
-        ? err
-        : (err instanceof Error ? err.message : null) ?? 'Failed to fetch playlist info';
-      setFetchError(msg);
+      if (reqId !== requestIdRef.current) return;
+      setFetchError(extractErrorMessage(err, 'Failed to fetch playlist info'));
     } finally {
-      setIsFetching(false);
+      if (reqId === requestIdRef.current) {
+        setIsFetching(false);
+      }
     }
-  };
+  }, [url]);
+
+  // Accept quick hand-off from VideoInput ("Open in Playlist")
+  const initialRoutedUrlRef = useRef<string | null>(null);
+  useEffect(() => {
+    const state = location.state as { playlistUrl?: string } | null;
+    const routed = state?.playlistUrl?.trim();
+    if (!routed || initialRoutedUrlRef.current === routed) return;
+    initialRoutedUrlRef.current = routed;
+    setUrl(routed);
+    void handleFetch(routed);
+  }, [location.state, handleFetch]);
 
   const toggleItem = (idx: number) => {
     setSelected((prev) => {
@@ -79,41 +136,37 @@ const PlaylistPage: React.FC = () => {
     setIsQueuing(true);
     const toQueue = playlistInfo.entries.filter((_, i) => selected.has(i));
     let queued = 0;
+    let failed = 0;
+    let lastError = '';
     for (const item of toQueue) {
       try {
-        const jobId = await startDownload({
+        await enqueueDownloadJob(addJob, {
           url: item.url,
           quality,
           audioOnly,
-          subtitleOptions: { enabled: false, language: 'en', mode: 'embed', includeAuto: false },
-          advanced: DEFAULT_ADVANCED_OPTIONS,
-        });
-        const job: DownloadJob = {
-          jobId,
-          url: item.url,
+          subtitleOptions,
+          advanced,
           title: item.title,
           thumbnail: item.thumbnail,
-          uploader: item.uploader,
+          uploader: item.uploader || playlistInfo.uploader,
           duration: item.duration,
-          quality,
-          audioOnly,
-          subtitleOptions: { enabled: false, language: 'en', mode: 'embed', includeAuto: false },
-          format: audioOnly ? 'mp3' : 'mp4',
-          status: 'queued',
-          progress: 0,
-          speed: '',
-          eta: '',
-          createdAt: Date.now(),
-        };
-        addJob(job);
+        });
         queued++;
-      } catch {
-        // continue with others
+      } catch (err) {
+        failed++;
+        lastError = extractErrorMessage(err, 'Failed to queue item');
       }
     }
     setIsQueuing(false);
-    toast.success(`${queued} item${queued !== 1 ? 's' : ''} added to queue!`);
-    navigate('/queue');
+    if (queued > 0 && failed === 0) {
+      toast.success(`${queued} item${queued !== 1 ? 's' : ''} added to queue!`);
+      navigate('/queue');
+    } else if (queued > 0 && failed > 0) {
+      toast.error(`Added ${queued} item(s), but ${failed} failed: ${lastError}`);
+      navigate('/queue');
+    } else if (failed > 0) {
+      toast.error(`Failed to add ${failed} item(s): ${lastError}`);
+    }
   };
 
   return (
@@ -130,23 +183,47 @@ const PlaylistPage: React.FC = () => {
         <TextField
           fullWidth value={url}
           onChange={(e) => { setUrl(e.target.value); setFetchError(null); }}
-          onKeyDown={(e) => e.key === 'Enter' && handleFetch()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') void handleFetch();
+            if (e.key === 'Escape' && url) {
+              e.preventDefault();
+              requestIdRef.current += 1;
+              setIsFetching(false);
+              setUrl('');
+              setPlaylistInfo(null);
+              setFetchError(null);
+            }
+          }}
           placeholder="https://www.youtube.com/playlist?list=..."
           error={!!fetchError}
           helperText={fetchError || ' '}
           disabled={isFetching}
           InputProps={{
-            startAdornment: <InputAdornment position="start"><LinkIcon sx={{ color: 'text.disabled', fontSize: 20 }} /></InputAdornment>,
+            startAdornment: <InputAdornment position="start"><LinkIcon sx={{ color: 'text.secondary', fontSize: 20 }} /></InputAdornment>,
             endAdornment: url ? (
               <InputAdornment position="end">
-                <IconButton size="small" onClick={() => { setUrl(''); setPlaylistInfo(null); setFetchError(null); }}
-                  sx={{ color: 'text.secondary', '&:hover': { color: 'text.primary' } }}>
+                <IconButton
+                  size="small"
+                  aria-label="Clear playlist URL"
+                  onClick={() => { requestIdRef.current += 1; setIsFetching(false); setUrl(''); setPlaylistInfo(null); setFetchError(null); }}
+                  sx={{ color: 'text.secondary', '&:hover': { color: 'text.primary' } }}
+                >
                   <ClearIcon fontSize="small" />
                 </IconButton>
               </InputAdornment>
             ) : (
               <InputAdornment position="end">
-                <IconButton size="small" onClick={async () => { const t = await navigator.clipboard.readText(); if (t) setUrl(t.trim()); }}
+                <IconButton
+                  size="small"
+                  aria-label="Paste playlist URL from clipboard"
+                  onClick={async () => {
+                  try {
+                    const t = await navigator.clipboard.readText();
+                    if (t) setUrl(t.trim());
+                  } catch {
+                    toast.error('Clipboard read was denied');
+                  }
+                }}
                   sx={{ color: 'text.secondary', '&:hover': { color: 'text.primary' } }}>
                   <PasteIcon fontSize="small" />
                 </IconButton>
@@ -170,7 +247,7 @@ const PlaylistPage: React.FC = () => {
           }}
         />
 
-        <Box component="button" className="sketch-button" onClick={handleFetch} disabled={isFetching || !url.trim()} sx={{
+        <Box component="button" className="sketch-button" onClick={() => void handleFetch()} disabled={isFetching || !url.trim()} sx={{
           mt: 2, width: '100%', py: 1.5,
           display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 1,
         }}>
@@ -179,9 +256,8 @@ const PlaylistPage: React.FC = () => {
       </Box>
 
       {/* Playlist items */}
-      <AnimatePresence>
-        {playlistInfo && (
-          <motion.div initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.3 }}>
+      {playlistInfo && (
+        <Box className="sketch-reveal">
             {/* Playlist header */}
             <Box className="tape-decoration relative" sx={{ p: 2.5, bgcolor: 'background.paper', border: '2px solid', borderColor: 'text.primary', borderRadius: '255px 15px 225px 15px/15px 225px 15px 255px', mb: 2, transform: 'rotate(-0.5deg)', boxShadow: '4px 4px 0 0 rgba(45,45,45,0.85)' }}>
               <Box display="flex" alignItems="center" justifyContent="space-between">
@@ -200,35 +276,20 @@ const PlaylistPage: React.FC = () => {
                 />
               </Box>
 
-              {/* Options row */}
-              <Box display="flex" gap={2} mt={2} alignItems="center" flexWrap="wrap">
-                <Box display="flex" gap={1}>
-                  {['720p', '1080p', '480p', '360p'].map((q) => (
-                    <Button key={q} size="small" onClick={() => setQuality(q)}
-                      sx={{
-                        borderRadius: '255px 15px 225px 15px/15px 225px 15px 255px', py: 0.5, px: 1.5, fontSize: '0.9rem', fontWeight: 600,
-                        border: '2px solid', minWidth: 0, fontFamily: 'Patrick Hand',
-                        borderColor: quality === q ? 'primary.main' : 'text.primary',
-                        bgcolor: quality === q ? 'primary.main' : 'transparent',
-                        color: quality === q ? '#fff' : 'text.primary',
-                        transform: quality === q ? 'rotate(-2deg)' : 'none',
-                        boxShadow: quality === q ? '1px 2px 0px rgba(0,0,0,0.5)' : 'none',
-                      }}>
-                      {q}
-                    </Button>
-                  ))}
-                </Box>
-                <Button size="small" onClick={() => setAudioOnly(!audioOnly)}
-                  sx={{
-                    borderRadius: '255px 15px 225px 15px/15px 225px 15px 255px', py: 0.5, px: 1.5, fontSize: '0.9rem', fontWeight: 600, border: '2px solid', minWidth: 0, fontFamily: 'Patrick Hand',
-                    borderColor: audioOnly ? 'primary.main' : 'text.primary',
-                    bgcolor: audioOnly ? 'primary.main' : 'transparent',
-                    color: audioOnly ? '#fff' : 'text.primary',
-                    transform: audioOnly ? 'rotate(2deg)' : 'none',
-                    boxShadow: audioOnly ? '1px 2px 0px rgba(0,0,0,0.5)' : 'none',
-                  }}>
-                  {audioOnly ? '🎵 Audio Only' : '🎬 Video'}
-                </Button>
+              {/* Full quality/audio/codec/subtitle options via shared FormatSelector */}
+              <Box mt={2.5} pt={2} sx={{ borderTop: '2px dashed', borderTopColor: 'divider' }}>
+                <FormatSelector
+                  videoInfo={PLAYLIST_FORMAT_INFO}
+                  audioOnly={audioOnly}
+                  setAudioOnly={setAudioOnly}
+                  quality={quality}
+                  setQuality={setQuality}
+                  subtitleOptions={subtitleOptions}
+                  setSubtitleOptions={setSubtitleOptions}
+                  advanced={advanced}
+                  setAdvanced={setAdvanced}
+                  disabled={isQueuing}
+                />
               </Box>
             </Box>
 
@@ -239,6 +300,7 @@ const PlaylistPage: React.FC = () => {
                   checked={selected.size === playlistInfo.entries.length}
                   indeterminate={selected.size > 0 && selected.size < playlistInfo.entries.length}
                   onChange={toggleAll} size="small"
+                  inputProps={{ 'aria-label': 'Select all playlist items' }}
                   sx={{ color: 'text.primary', '&.Mui-checked': { color: 'primary.main' }, p: 0 }}
                 />
                 <Typography variant="body1" color="text.primary" fontWeight={600} sx={{ fontFamily: 'Patrick Hand' }}>
@@ -246,37 +308,75 @@ const PlaylistPage: React.FC = () => {
                 </Typography>
               </Box>
 
-              <Box display="flex" flexDirection="column" gap={0.75} maxHeight={400} overflow="auto"
-                sx={{ '&::-webkit-scrollbar': { width: 6 }, '&::-webkit-scrollbar-thumb': { bgcolor: 'rgba(0,0,0,0.1)', borderRadius: 2, '.dark-mode &': { bgcolor: 'rgba(255,255,255,0.1)' } } }}>
-                {playlistInfo.entries.map((item, idx) => (
-                  <Box key={idx} display="flex" alignItems="center" gap={1.5} py={0.75}
-                    sx={{ borderRadius: '255px 15px 225px 15px/15px 225px 15px 255px', px: 0.5, cursor: 'pointer', '&:hover': { bgcolor: 'rgba(0,0,0,0.05)', '.dark-mode &': { bgcolor: 'rgba(255,255,255,0.05)' } } }}
-                    onClick={() => toggleItem(idx)}>
-                    <Checkbox
-                      checked={selected.has(idx)} size="small"
-                      sx={{ color: 'text.secondary', '&.Mui-checked': { color: 'primary.main' }, p: 0, flexShrink: 0 }}
-                      onClick={(e) => { e.stopPropagation(); toggleItem(idx); }}
-                    />
-                    <Typography variant="caption" color="text.secondary" sx={{ width: 24, flexShrink: 0, textAlign: 'right', fontFamily: 'Patrick Hand', fontSize: '1rem' }}>
-                      {idx + 1}
-                    </Typography>
-                    {item.thumbnail && (
-                      <Box component="img" src={item.thumbnail} alt={item.title}
-                        sx={{ width: 48, height: 27, border: '2px solid', borderColor: 'text.primary', borderRadius: '2px', objectFit: 'cover', flexShrink: 0, opacity: selected.has(idx) ? 1 : 0.4 }} />
-                    )}
-                    <Box flex={1} minWidth={0}>
-                      <Typography variant="body1" fontSize="1rem" fontWeight={500}
-                        sx={{ opacity: selected.has(idx) ? 1 : 0.5, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis', fontFamily: 'Patrick Hand' }}>
-                        {item.title}
-                      </Typography>
-                      {item.duration && (
-                        <Typography variant="caption" color="text.secondary" fontSize="0.8rem" sx={{ fontFamily: 'Patrick Hand' }}>
-                          {formatDuration(item.duration)}
+              <Box
+                ref={listParentRef}
+                data-testid="playlist-scroll-container"
+                maxHeight={400}
+                overflow="auto"
+                sx={{ '&::-webkit-scrollbar': { width: 6 }, '&::-webkit-scrollbar-thumb': { bgcolor: 'rgba(0,0,0,0.1)', borderRadius: 2, '.dark-mode &': { bgcolor: 'rgba(255,255,255,0.1)' } } }}
+              >
+                <Box sx={{ height: `${rowVirtualizer.getTotalSize()}px`, width: '100%', position: 'relative' }}>
+                  {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+                    const idx = virtualRow.index;
+                    const item = playlistInfo.entries[idx];
+                    if (!item) return null;
+                    return (
+                      <Box
+                        key={virtualRow.key}
+                        ref={rowVirtualizer.measureElement}
+                        data-index={idx}
+                        display="flex"
+                        alignItems="center"
+                        gap={1.5}
+                        py={0.75}
+                        sx={{
+                          position: 'absolute',
+                          top: 0,
+                          left: 0,
+                          width: '100%',
+                          transform: `translateY(${virtualRow.start}px)`,
+                          borderRadius: '255px 15px 225px 15px/15px 225px 15px 255px',
+                          px: 0.5,
+                          cursor: 'pointer',
+                          '&:hover': { bgcolor: 'rgba(0,0,0,0.05)', '.dark-mode &': { bgcolor: 'rgba(255,255,255,0.05)' } },
+                        }}
+                        tabIndex={0}
+                        onClick={() => toggleItem(idx)}
+                        onKeyDown={(e) => {
+                          if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                            e.preventDefault();
+                            toggleItem(idx);
+                          }
+                        }}
+                      >
+                        <Checkbox
+                          checked={selected.has(idx)} size="small"
+                          inputProps={{ 'aria-label': `Select ${item.title}` }}
+                          sx={{ color: 'text.secondary', '&.Mui-checked': { color: 'primary.main' }, p: 0, flexShrink: 0 }}
+                          onClick={(e) => { e.stopPropagation(); toggleItem(idx); }}
+                        />
+                        <Typography variant="caption" color="text.secondary" sx={{ width: 28, flexShrink: 0, textAlign: 'right', fontFamily: 'Patrick Hand', fontSize: '1rem' }}>
+                          {idx + 1}
                         </Typography>
-                      )}
-                    </Box>
-                  </Box>
-                ))}
+                        {item.thumbnail && (
+                          <Box component="img" src={item.thumbnail} alt={item.title}
+                            sx={{ width: 48, height: 27, border: '2px solid', borderColor: 'text.primary', borderRadius: '2px', objectFit: 'cover', flexShrink: 0, opacity: selected.has(idx) ? 1 : 0.4 }} />
+                        )}
+                        <Box flex={1} minWidth={0}>
+                          <Typography variant="body1" fontSize="1rem" fontWeight={500}
+                            sx={{ opacity: selected.has(idx) ? 1 : 0.5, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis', fontFamily: 'Patrick Hand' }}>
+                            {item.title}
+                          </Typography>
+                          {item.duration && (
+                            <Typography variant="caption" color="text.secondary" fontSize="0.8rem" sx={{ fontFamily: 'Patrick Hand' }}>
+                              {formatDuration(item.duration)}
+                            </Typography>
+                          )}
+                        </Box>
+                      </Box>
+                    );
+                  })}
+                </Box>
               </Box>
             </Box>
 
@@ -290,9 +390,8 @@ const PlaylistPage: React.FC = () => {
               <AddIcon />
               {isQueuing ? 'Queuing…' : `Queue ${selected.size} Download${selected.size !== 1 ? 's' : ''}`}
             </Box>
-          </motion.div>
-        )}
-      </AnimatePresence>
+        </Box>
+      )}
     </Container>
   );
 };

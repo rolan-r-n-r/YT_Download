@@ -3,6 +3,7 @@ import { Box, Typography } from '@mui/material';
 import { AccessTime, Person } from '@mui/icons-material';
 import type { VideoInfo } from '../../types/video';
 import { formatDuration } from '../../utils/formatters';
+import { SKETCH_RADIUS } from '../../utils/sketchStyles';
 
 interface VideoPreviewProps {
   videoInfo: VideoInfo;
@@ -18,10 +19,8 @@ const VideoPreview: React.FC<VideoPreviewProps> = ({ videoInfo }) => {
         // ── Proper sketch card — no tape-decoration (causes floating gray box) ──
         border: '2px solid',
         borderColor: 'text.primary',
-        borderRadius: '255px 15px 225px 15px/15px 225px 15px 255px',
-        // Explicit bg so it never goes transparent in dark mode
-        bgcolor: '#2e2e38',
-        '.light-mode &, body:not(.dark-mode) &': { bgcolor: '#ffffff' },
+        borderRadius: SKETCH_RADIUS,
+        bgcolor: 'background.paper',
         boxShadow: '4px 4px 0 0 rgba(0,0,0,0.85)',
         transform: 'rotate(1.5deg)',
         animation: 'fadeSlideIn 0.35s ease-out',
@@ -68,7 +67,7 @@ const VideoPreview: React.FC<VideoPreviewProps> = ({ videoInfo }) => {
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              color: 'text.disabled',
+              color: 'text.secondary',
               fontSize: '0.75rem',
               fontFamily: 'Patrick Hand',
             }}
@@ -120,7 +119,7 @@ const VideoPreview: React.FC<VideoPreviewProps> = ({ videoInfo }) => {
         <Box display="flex" alignItems="center" gap={2} flexWrap="wrap" mb={1.5}>
           {videoInfo.uploader && (
             <Box display="flex" alignItems="center" gap={0.5}>
-              <Person sx={{ fontSize: 14, color: 'text.disabled' }} />
+              <Person sx={{ fontSize: 14, color: 'text.secondary' }} />
               <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'Patrick Hand', fontSize: '0.82rem' }}>
                 {videoInfo.uploader}
               </Typography>
@@ -129,7 +128,7 @@ const VideoPreview: React.FC<VideoPreviewProps> = ({ videoInfo }) => {
 
           {videoInfo.duration > 0 && (
             <Box display="flex" alignItems="center" gap={0.5}>
-              <AccessTime sx={{ fontSize: 14, color: 'text.disabled' }} />
+              <AccessTime sx={{ fontSize: 14, color: 'text.secondary' }} />
               <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'Patrick Hand', fontSize: '0.82rem' }}>
                 {formatDuration(videoInfo.duration)}
               </Typography>
