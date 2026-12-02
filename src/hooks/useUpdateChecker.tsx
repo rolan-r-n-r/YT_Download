@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import toast from 'react-hot-toast';
 import { useSettingsStore } from '../store/settingsStore';
 import { saveSettings, IS_TAURI } from '../services/tauriApi';
@@ -32,11 +32,10 @@ export function useUpdateChecker(): UpdateState {
   const [ytdlpUpdate, setYtdlpUpdate] = useState<YtdlpUpdateInfo | null>(null);
   const [ytdlpUpdating, setYtdlpUpdating] = useState(false);
 
-  const settings = useSettingsStore((s) => s.settings);
   const setSettings = useSettingsStore((s) => s.setSettings);
-  const skippedVersion = settings.skippedAppVersion;
+  const skippedVersion = useSettingsStore((s) => s.settings.skippedAppVersion);
 
-  const startYtdlpUpdate = () => setYtdlpUpdating(true);
+  const startYtdlpUpdate = useCallback(() => setYtdlpUpdating(true), []);
 
   // Stable refs so the one-shot startup effect reads the latest values without
   // re-running when settings change.
@@ -48,11 +47,15 @@ export function useUpdateChecker(): UpdateState {
   useEffect(() => {
     if (!IS_TAURI) return;
 
+    let cancelled = false;
+
     const timer = setTimeout(async () => {
       const [app, ytdlp] = await Promise.allSettled([
         checkAppUpdate(),
         checkYtdlpUpdate(),
       ]);
+
+      if (cancelled) return;
 
       if (app.status === 'fulfilled' && app.value.available) {
         // Hide the banner if the user already skipped this exact version.
@@ -71,33 +74,51 @@ export function useUpdateChecker(): UpdateState {
       }
     }, STARTUP_DELAY_MS);
 
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
     // Intentionally run once on mount — refs keep handlers fresh.
   }, []);
 
-  const dismissAppUpdate = () => setAppUpdate(null);
+  const dismissAppUpdate = useCallback(() => setAppUpdate(null), []);
 
-  const skipAppVersion = (version: string) => {
-    const updated = { ...settings, skippedAppVersion: version };
-    setSettings(updated);
-    saveSettings(updated).catch(console.error);
-    setAppUpdate(null);
-  };
+  const skipAppVersion = useCallback(
+    (version: string) => {
+      const current = useSettingsStore.getState().settings;
+      const updated = { ...current, skippedAppVersion: version };
+      setSettings(updated);
+      saveSettings(updated).catch(console.error);
+      setAppUpdate(null);
+    },
+    [setSettings]
+  );
 
-  const onYtdlpDone = () => {
+  const onYtdlpDone = useCallback(() => {
     setYtdlpUpdating(false);
     setYtdlpUpdate(null);
-  };
+  }, []);
 
-  return {
-    appUpdate,
-    ytdlpUpdate,
-    ytdlpUpdating,
-    dismissAppUpdate,
-    skipAppVersion,
-    startYtdlpUpdate,
-    onYtdlpDone,
-  };
+  return useMemo(
+    () => ({
+      appUpdate,
+      ytdlpUpdate,
+      ytdlpUpdating,
+      dismissAppUpdate,
+      skipAppVersion,
+      startYtdlpUpdate,
+      onYtdlpDone,
+    }),
+    [
+      appUpdate,
+      ytdlpUpdate,
+      ytdlpUpdating,
+      dismissAppUpdate,
+      skipAppVersion,
+      startYtdlpUpdate,
+      onYtdlpDone,
+    ]
+  );
 }
 
 /** Sketch-styled toast offering to update yt-dlp. */

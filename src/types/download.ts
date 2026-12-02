@@ -29,17 +29,36 @@ export interface DownloadJob {
   duration?: number;
   quality: string;        // e.g. '1080p', 'best', 'audio'
   audioOnly: boolean;
-  subtitleOptions: SubtitleOptions;
+  subtitleOptions?: SubtitleOptions;
   filePath?: string;      // set on completion
   fileSize?: number;      // bytes
-  format: string;         // 'mp4' | 'mp3'
+  format: string;         // e.g. 'mp4', 'mkv', 'mp3', 'opus', 'flac'
   status: DownloadStatus;
   progress: number;
+  totalSize?: string;     // e.g. "123.4MiB"
   speed: string;
   eta: string;
   error?: string;
   createdAt: number;      // unix ms
   completedAt?: number;   // unix ms
+}
+
+/** Matches Rust `commands::history::HistoryItem` serialized output. */
+export interface HistoryItem {
+  jobId: string;
+  url: string;
+  title: string;
+  uploader: string | null;
+  thumbnail: string | null;
+  duration: number | null;
+  filePath: string | null;
+  fileSize: number | null;
+  format: string;
+  quality: string;
+  audioOnly: boolean;
+  status: string;
+  createdAt: number;      // unix ms
+  completedAt: number | null; // unix ms
 }
 
 export type VideoCodec = 'auto' | 'h264' | 'vp9' | 'av1';
@@ -70,6 +89,28 @@ export const DEFAULT_ADVANCED_OPTIONS: AdvancedOptions = {
   sponsorblockCategories: [],
 };
 
+export const DEFAULT_SUBTITLE_OPTIONS: SubtitleOptions = {
+  enabled: false,
+  language: 'en',
+  mode: 'embed',
+  includeAuto: false,
+};
+
+/**
+ * Predict output container format from download options, matching Rust
+ * `compute_format` in `src-tauri/src/services/download_manager/job.rs`.
+ */
+export function computeExpectedFormat(
+  audioOnly: boolean,
+  advanced?: Pick<AdvancedOptions, 'audioFormat' | 'videoCodec'>
+): string {
+  if (audioOnly) {
+    return (advanced?.audioFormat || 'mp3').trim().toLowerCase() || 'mp3';
+  }
+  const codec = (advanced?.videoCodec || 'auto').trim().toLowerCase();
+  return codec === 'vp9' || codec === 'av1' ? 'mkv' : 'mp4';
+}
+
 export interface DownloadOptions {
   url: string;
   quality: string;
@@ -99,6 +140,7 @@ export interface QueueJobPatch {
   jobId: string;
   status: DownloadStatus;
   progress: number;
+  totalSize?: string;     // e.g. "123.4MiB"
   speed: string;
   eta: string;
   error?: string | null;

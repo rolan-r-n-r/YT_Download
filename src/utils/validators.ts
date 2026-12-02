@@ -27,14 +27,21 @@ const SUPPORTED_DOMAINS = [
   'www.twitch.tv',
   'reddit.com',
   'www.reddit.com',
+  'v.redd.it',
   'tiktok.com',
   'www.tiktok.com',
+  'bilibili.com',
+  'www.bilibili.com',
+  'nicovideo.jp',
+  'www.nicovideo.jp',
+  'odysee.com',
+  'rumble.com',
 ];
 
 export function isValidUrl(url: string): boolean {
   try {
     const parsed = new URL(url.trim());
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    if (parsed.protocol !== 'https:') return false;
     return SUPPORTED_DOMAINS.some(
       (domain) => parsed.hostname === domain || parsed.hostname.endsWith(`.${domain}`)
     );

@@ -9,20 +9,13 @@ import {
   onDownloadCancelled,
   onDownloadPaused,
   onDownloadResumed,
+  onDownloadRetried,
   onQueueUpdated,
   getQueue,
   IS_TAURI,
   type UnlistenFn,
 } from '../services/tauriApi';
-import type { SubtitleOptions } from '../types/video';
-
-/** Backend get_queue omits per-download subtitle options; restored jobs use this default. */
-const DEFAULT_SUBTITLE_OPTIONS: SubtitleOptions = {
-  enabled: false,
-  language: 'en',
-  mode: 'embed',
-  includeAuto: false,
-};
+import { DEFAULT_SUBTITLE_OPTIONS } from '../types/download';
 
 /**
  * Hook that subscribes to all Tauri download events and syncs them into Zustand.
@@ -40,7 +33,11 @@ const DEFAULT_SUBTITLE_OPTIONS: SubtitleOptions = {
  * IMPORTANT: `queue://updated` sends a QueuePatch (compact status-only DTO), NOT a
  * full QueueState. Always use applyQueuePatch for events, setQueueState for getQueue().
  */
-export function useQueue() {
+/**
+ * Registers Tauri download event listeners and hydrates the persisted queue
+ * once on mount WITHOUT subscribing the caller component to store state.
+ */
+export function useQueueEvents(): void {
   const unlistenersRef = useRef<UnlistenFn[]>([]);
 
   useEffect(() => {
@@ -60,6 +57,7 @@ export function useQueue() {
         markCancelled,
         markPaused,
         markResumed,
+        markRetried,
         applyQueuePatch,
         setQueueState,
       } = useQueueStore.getState();
@@ -88,6 +86,9 @@ export function useQueue() {
         }),
         onDownloadResumed((payload) => {
           if (!cancelled) markResumed(payload.jobId);
+        }),
+        onDownloadRetried((payload) => {
+          if (!cancelled) markRetried(payload.jobId);
         }),
         // Use applyQueuePatch — NOT setQueueState — because queue://updated sends
         // compact QueueJobPatch objects, not full DownloadJob objects.
@@ -130,10 +131,4 @@ export function useQueue() {
     // Empty deps: actions are read via getState() inside, so this effect has no
     // reactive inputs and runs exactly once on mount.
   }, []);
-
-  return {
-    jobs: useQueueStore((s) => s.jobs),
-    activeCount: useQueueStore((s) => s.activeCount),
-    maxConcurrent: useQueueStore((s) => s.maxConcurrent),
-  };
 }

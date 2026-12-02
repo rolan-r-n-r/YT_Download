@@ -1,5 +1,26 @@
+import type { AudioBitrate, AudioFormat, VideoCodec } from './download';
+
 export type ThemeMode = 'dark' | 'light' | 'system';
 export type CookieBrowser = 'none' | 'chrome' | 'edge' | 'firefox' | 'brave' | 'opera' | 'safari';
+
+/** Persisted across route navigation and restarts so format selections aren't reset. */
+export interface DownloadPreferences {
+  audioOnly: boolean;
+  quality: string;
+  videoCodec: VideoCodec;
+  audioFormat: AudioFormat;
+  audioQuality: AudioBitrate;
+  embedThumbnail: boolean;
+}
+
+export const DEFAULT_DOWNLOAD_PREFERENCES: DownloadPreferences = {
+  audioOnly: false,
+  quality: '1080p',
+  videoCodec: 'auto',
+  audioFormat: 'mp3',
+  audioQuality: '192',
+  embedThumbnail: false,
+};
 
 export interface AppSettings {
   // Directories

@@ -1,7 +1,13 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { VideoInfo, PlaylistInfo } from '../types/video';
-import type { DownloadOptions, DownloadJob, QueueState, QueuePatch, ProgressPayload } from '../types/download';
+import type {
+  DownloadOptions,
+  HistoryItem,
+  QueueState,
+  QueuePatch,
+  ProgressPayload,
+} from '../types/download';
 import type { AppSettings, BinaryStatus } from '../types/settings';
 
 // ─── Environment Detection ─────────────────────────────────────────────────────
@@ -42,14 +48,22 @@ export async function retryDownload(jobId: string): Promise<void> {
   return invoke<void>('retry_download', { jobId });
 }
 
+export async function removeJob(jobId: string): Promise<void> {
+  return invoke<void>('remove_job', { jobId });
+}
+
+export async function clearFinished(): Promise<void> {
+  return invoke<void>('clear_finished');
+}
+
 export async function getQueue(): Promise<QueueState> {
   return invoke<QueueState>('get_queue');
 }
 
 // ─── History Commands ──────────────────────────────────────────────────────────
 
-export async function getHistory(page = 0, pageSize = 50): Promise<DownloadJob[]> {
-  return invoke<DownloadJob[]>('get_history', { page, pageSize });
+export async function getHistory(page = 0, pageSize = 50): Promise<HistoryItem[]> {
+  return invoke<HistoryItem[]>('get_history', { page, pageSize });
 }
 
 export async function deleteHistoryItem(jobId: string): Promise<void> {
@@ -141,6 +155,15 @@ export function onDownloadResumed(
 ): Promise<UnlistenFn> {
   return listen<{ jobId: string }>(
     'download://resumed',
+    (event) => callback(event.payload)
+  );
+}
+
+export function onDownloadRetried(
+  callback: (payload: { jobId: string }) => void
+): Promise<UnlistenFn> {
+  return listen<{ jobId: string }>(
+    'download://retried',
     (event) => callback(event.payload)
   );
 }
