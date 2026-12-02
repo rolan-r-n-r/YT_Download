@@ -24,8 +24,8 @@ pnpm-debug.log*
 .env.*
 !.env.example
 
-# Claude
-.claude/
+#temp
+Scratch/
 
 # Editor / OS
 .vscode/*
