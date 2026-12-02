@@ -273,7 +273,17 @@ fn is_protected_os_dir(path: &Path) -> bool {
             return true;
         }
         const PROTECTED: &[&str] = &[
-            "/bin", "/sbin", "/usr", "/etc", "/boot", "/dev", "/proc", "/sys", "/System",
+            "/bin",
+            "/sbin",
+            "/usr",
+            "/etc",
+            "/private/etc",
+            "/boot",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/System",
+            "/Library",
         ];
         PROTECTED
             .iter()
@@ -467,8 +477,13 @@ mod tests {
         assert!(validate_download_dir(r"\\attacker\share\dl").is_err());
 
         let dir = make_temp_dir("dl_dir");
-        let traversal = format!("{}\\..\\escape", dir.display());
+        let traversal = format!("{}/../escape", dir.display());
         assert!(validate_download_dir(&traversal).is_err());
+        #[cfg(windows)]
+        {
+            let win_traversal = format!("{}\\..\\escape", dir.display());
+            assert!(validate_download_dir(&win_traversal).is_err());
+        }
 
         let valid_new = dir.join("nested").join("videos");
         assert!(validate_download_dir(valid_new.to_str().unwrap())
