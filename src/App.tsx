@@ -1,23 +1,26 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
-import { ThemeProvider, createTheme, CssBaseline, Box, Typography, Button } from '@mui/material';
+import { ThemeProvider, createTheme, CssBaseline, Box, Typography, Button, CircularProgress } from '@mui/material';
 import { Toaster } from 'react-hot-toast';
 import { useSettingsStore } from './store/settingsStore';
-import { useQueue } from './hooks/useQueue';
+import { useSettings } from './hooks/useSettings';
+import { useQueueEvents } from './hooks/useQueue';
 import { IS_TAURI } from './services/tauriApi';
 import AppLayout from './components/layout/AppLayout';
-import DownloadPage from './pages/DownloadPage';
-import QueuePage from './pages/QueuePage';
-import PlaylistPage from './pages/PlaylistPage';
-import HistoryPage from './pages/HistoryPage';
-import SettingsPage from './pages/SettingsPage';
 import SetupPage from './components/setup/SetupPage';
 import { UpdateProvider } from './components/updater';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { SKETCH_RADIUS } from './utils/sketchStyles';
 import DesktopMacIcon from '@mui/icons-material/DesktopMac';
 
+const DownloadPage = lazy(() => import('./pages/DownloadPage'));
+const QueuePage = lazy(() => import('./pages/QueuePage'));
+const PlaylistPage = lazy(() => import('./pages/PlaylistPage'));
+const HistoryPage = lazy(() => import('./pages/HistoryPage'));
+const SettingsPage = lazy(() => import('./pages/SettingsPage'));
+
 function QueueListener() {
-  useQueue();
+  useQueueEvents();
   return null;
 }
 
@@ -71,8 +74,10 @@ function BrowserModeBanner() {
 }
 
 function AppContent() {
+  useSettings();
   const themeMode = useSettingsStore((s) => s.settings.theme);
   const [setupDone, setSetupDone] = useState(false);
+  const handleSetupComplete = useCallback(() => setSetupDone(true), []);
 
   // Resolve 'system' preference
   const [systemDark, setSystemDark] = React.useState(
@@ -103,8 +108,8 @@ function AppContent() {
           main: '#ff4d4d', // sketch accent
         },
         background: {
-          default: 'transparent',
-          paper: 'transparent',
+          default: isDark ? '#1e1e24' : '#fdfbf7',
+          paper: isDark ? '#2e2e38' : '#ffffff',
         },
         text: isDark
           ? { primary: '#fdfbf7', secondary: 'rgba(253, 251, 247, 0.7)' }
@@ -126,7 +131,6 @@ function AppContent() {
           styleOverrides: {
             root: {
               backgroundImage: 'none',
-              backgroundColor: 'transparent',
               border: 'none',
               boxShadow: 'none',
             },
@@ -147,7 +151,7 @@ function AppContent() {
               fontFamily: '"Patrick Hand", cursive',
               fontSize: '0.85rem',
               fontWeight: 600,
-              borderRadius: '255px 15px 225px 15px/15px 225px 15px 255px',
+              borderRadius: SKETCH_RADIUS,
               border: '1.5px solid rgba(253,251,247,0.8)',
               boxShadow: '2px 2px 0 0 rgba(45,45,45,0.85)',
             },
@@ -166,21 +170,29 @@ function AppContent() {
         <BrowserModeBanner />
       ) : !setupDone ? (
         /* First-run setup wizard: download yt-dlp if missing */
-        <SetupPage onComplete={() => setSetupDone(true)} />
+        <SetupPage onComplete={handleSetupComplete} />
       ) : (
         /* Main app */
         <UpdateProvider>
           <QueueListener />
           <BrowserRouter>
-            <Routes>
-              <Route path="/" element={<AppLayout />}>
-                <Route index element={<DownloadPage />} />
-                <Route path="queue" element={<QueuePage />} />
-                <Route path="playlist" element={<PlaylistPage />} />
-                <Route path="history" element={<HistoryPage />} />
-                <Route path="settings" element={<SettingsPage />} />
-              </Route>
-            </Routes>
+            <Suspense
+              fallback={
+                <Box display="flex" alignItems="center" justifyContent="center" py={12}>
+                  <CircularProgress size={28} />
+                </Box>
+              }
+            >
+              <Routes>
+                <Route path="/" element={<AppLayout />}>
+                  <Route index element={<DownloadPage />} />
+                  <Route path="queue" element={<QueuePage />} />
+                  <Route path="playlist" element={<PlaylistPage />} />
+                  <Route path="history" element={<HistoryPage />} />
+                  <Route path="settings" element={<SettingsPage />} />
+                </Route>
+              </Routes>
+            </Suspense>
           </BrowserRouter>
           <Toaster
             position="bottom-right"
@@ -190,7 +202,7 @@ function AppContent() {
                 color: isDark ? '#fdfbf7' : '#2d2d2d',
                 border: '2px solid',
                 borderColor: isDark ? 'rgba(253,251,247,0.7)' : 'rgba(45,45,45,0.7)',
-                borderRadius: '255px 15px 225px 15px/15px 225px 15px 255px',
+                borderRadius: SKETCH_RADIUS,
                 boxShadow: '3px 3px 0 0 rgba(45,45,45,0.6)',
                 fontFamily: '"Patrick Hand", cursive',
                 fontSize: '1rem',

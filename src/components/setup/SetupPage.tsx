@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Box, Typography, LinearProgress, Stack, CircularProgress,
 } from '@mui/material';
@@ -79,12 +79,16 @@ export default function SetupPage({ onComplete }: Props) {
   ]);
   const [downloading, setDownloading] = useState(false);
   const [overallError, setOverallError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
+    let cancelled = false;
     let unlisten: UnlistenFn | null = null;
 
     async function init() {
-      unlisten = await onSetupProgress((payload: SetupProgress) => {
+      const fn = await onSetupProgress((payload: SetupProgress) => {
+        if (cancelled || !mountedRef.current) return;
         setSteps((prev) =>
           prev.map((s) =>
             s.key === payload.name
@@ -104,8 +108,15 @@ export default function SetupPage({ onComplete }: Props) {
         );
       });
 
+      if (cancelled) {
+        fn();
+        return;
+      }
+      unlisten = fn;
+
       try {
         const result = await checkSetup();
+        if (cancelled) return;
         setCheckResult(result);
         setSteps((prev) =>
           prev.map((s) => ({
@@ -130,20 +141,29 @@ export default function SetupPage({ onComplete }: Props) {
           return;
         }
       } catch (e) {
-        setOverallError(`Failed to check binaries: ${e}`);
+        if (!cancelled) {
+          setOverallError(`Failed to check binaries: ${e}`);
+        }
       } finally {
-        setChecking(false);
+        if (!cancelled) {
+          setChecking(false);
+        }
       }
     }
 
     init().catch(console.error);
-    return () => { if (unlisten) unlisten(); };
+    return () => {
+      cancelled = true;
+      mountedRef.current = false;
+      if (unlisten) unlisten();
+    };
   }, [onComplete]);
 
   const updateStep = (key: string, partial: Partial<Step>) =>
     setSteps((prev) => prev.map((s) => (s.key === key ? { ...s, ...partial } : s)));
 
   const runSetup = async (skipFfmpeg = false) => {
+    if (downloading) return;
     setDownloading(true);
     setOverallError(null);
 
@@ -154,8 +174,10 @@ export default function SetupPage({ onComplete }: Props) {
       updateStep('ytdlp', { state: 'running', message: 'Starting...' });
       try {
         await downloadYtdlp();
+        if (!mountedRef.current) return;
         updateStep('ytdlp', { state: 'done', progress: 100, message: 'Installed!' });
       } catch (e) {
+        if (!mountedRef.current) return;
         const msg = String(e);
         updateStep('ytdlp', { state: 'error', error: msg, message: 'Failed' });
         setOverallError(`yt-dlp download failed: ${msg}`);
@@ -168,8 +190,10 @@ export default function SetupPage({ onComplete }: Props) {
       updateStep('ffmpeg', { state: 'running', message: 'Starting...' });
       try {
         await downloadFfmpeg();
+        if (!mountedRef.current) return;
         updateStep('ffmpeg', { state: 'done', progress: 100, message: 'Installed!' });
       } catch (e) {
+        if (!mountedRef.current) return;
         const msg = String(e);
         updateStep('ffmpeg', { state: 'error', error: msg, message: 'Failed (optional)' });
       }
@@ -177,6 +201,7 @@ export default function SetupPage({ onComplete }: Props) {
       updateStep('ffmpeg', { state: 'skipped', message: 'Skipped' });
     }
 
+    if (!mountedRef.current) return;
     setDownloading(false);
     onComplete();
   };
@@ -521,7 +546,7 @@ export default function SetupPage({ onComplete }: Props) {
         {/* ── Footer note ── */}
         <Typography
           variant="caption"
-          color="text.disabled"
+          color="text.secondary"
           sx={{
             display: 'block', textAlign: 'center', mt: 2.5,
             fontFamily: 'Patrick Hand', fontSize: '0.85rem', lineHeight: 1.5,

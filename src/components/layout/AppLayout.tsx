@@ -1,10 +1,32 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Box } from '@mui/material';
-import { Outlet } from 'react-router-dom';
+import { Outlet, useNavigate } from 'react-router-dom';
 import Sidebar from './Sidebar';
 import { AppUpdateBanner } from '../updater';
 
+const ROUTE_SHORTCUTS: Record<string, string> = {
+  '1': '/',
+  '2': '/queue',
+  '3': '/playlist',
+  '4': '/history',
+  '5': '/settings',
+};
+
 const AppLayout: React.FC = () => {
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      const route = ROUTE_SHORTCUTS[e.key];
+      if (!route) return;
+      e.preventDefault();
+      navigate(route);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [navigate]);
+
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', height: '100vh', overflow: 'hidden' }}>
       <AppUpdateBanner />

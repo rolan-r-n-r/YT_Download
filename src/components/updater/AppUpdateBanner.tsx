@@ -4,8 +4,7 @@ import RocketLaunchIcon from '@mui/icons-material/RocketLaunch';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import { openReleasePage } from '../../services/updaterService';
 import { useUpdateContext } from './UpdateContext';
-
-const SKETCH_RADIUS = '255px 15px 225px 15px/15px 225px 15px 255px';
+import { SKETCH_RADIUS } from '../../utils/sketchStyles';
 
 /**
  * Dismissable sticky banner shown at the top of the app when a newer release is

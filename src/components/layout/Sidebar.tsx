@@ -1,14 +1,23 @@
 import React from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
-import { Box, Typography, Tooltip, Badge } from '@mui/material';
+import { Box, Typography, Tooltip, Badge, IconButton } from '@mui/material';
 import {
   Download as DownloadIcon,
   PlaylistPlay as QueueIcon,
   History as HistoryIcon,
   Settings as SettingsIcon,
   List as PlaylistIcon,
+  DarkMode as DarkModeIcon,
+  LightMode as LightModeIcon,
+  SettingsBrightness as SystemModeIcon,
 } from '@mui/icons-material';
 import { useQueueStore } from '../../store/queueStore';
+import { useSettingsStore } from '../../store/settingsStore';
+import { saveSettings } from '../../services/tauriApi';
+import { extractErrorMessage } from '../../utils/errors';
+import { SKETCH_RADIUS } from '../../utils/sketchStyles';
+import type { ThemeMode } from '../../types/settings';
+import toast from 'react-hot-toast';
 
 interface NavItem {
   path: string;
@@ -17,12 +26,41 @@ interface NavItem {
   badgeCount?: number;
 }
 
+const THEME_ORDER: ThemeMode[] = ['dark', 'light', 'system'];
+const THEME_META: Record<ThemeMode, { label: string; icon: React.ReactElement }> = {
+  dark: { label: 'Theme: Dark (click for Light)', icon: <DarkModeIcon fontSize="small" /> },
+  light: { label: 'Theme: Light (click for System)', icon: <LightModeIcon fontSize="small" /> },
+  system: { label: 'Theme: System (click for Dark)', icon: <SystemModeIcon fontSize="small" /> },
+};
+
 const Sidebar: React.FC = () => {
   const location = useLocation();
-  const jobs = useQueueStore((s) => s.jobs);
-  const activeCount = jobs.filter(
-    (j) => j.status === 'downloading' || j.status === 'queued'
-  ).length;
+  const currentTheme: ThemeMode = useSettingsStore((s) => s.settings.theme ?? 'dark');
+  const setSettings = useSettingsStore((s) => s.setSettings);
+  const cycleTheme = () => {
+    const next = THEME_ORDER[(THEME_ORDER.indexOf(currentTheme) + 1) % THEME_ORDER.length];
+    const updated = { ...useSettingsStore.getState().settings, theme: next };
+    setSettings(updated);
+    void saveSettings(updated).catch((err) => {
+      toast.error(extractErrorMessage(err, 'Failed to save theme'));
+    });
+  };
+  // Select only the primitive count so progress ticks don't re-render the sidebar.
+  const activeCount = useQueueStore((s) => {
+    let count = 0;
+    for (const j of s.jobs) {
+      if (
+        j.status === 'queued' ||
+        j.status === 'downloading' ||
+        j.status === 'merging' ||
+        j.status === 'converting' ||
+        j.status === 'finalizing'
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  });
 
   const navItems: NavItem[] = [
     { path: '/', label: 'Download', icon: <DownloadIcon /> },
@@ -161,6 +199,24 @@ const Sidebar: React.FC = () => {
           );
         })}
       </Box>
+
+      {/* Quick theme cycle toggle */}
+      <Tooltip title={THEME_META[currentTheme].label} placement="right">
+        <IconButton
+          size="small"
+          aria-label="Toggle theme mode"
+          onClick={cycleTheme}
+          sx={{
+            color: 'text.secondary',
+            border: '1.5px solid',
+            borderColor: 'divider',
+            borderRadius: SKETCH_RADIUS,
+            '&:hover': { color: 'primary.main', borderColor: 'primary.main' },
+          }}
+        >
+          {THEME_META[currentTheme].icon}
+        </IconButton>
+      </Tooltip>
     </Box>
   );
 };

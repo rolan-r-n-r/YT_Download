@@ -1,11 +1,18 @@
-import { useEffect, useRef, useState } from 'react';
-import { Box, Typography, LinearProgress, CircularProgress } from '@mui/material';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Box,
+  Typography,
+  LinearProgress,
+  CircularProgress,
+  Dialog,
+  DialogContent,
+} from '@mui/material';
 import CheckCircleIcon from '@mui/icons-material/CheckCircle';
 import ErrorIcon from '@mui/icons-material/Error';
 import { onSetupProgress, type SetupProgress, type UnlistenFn } from '../../services/tauriApi';
 import { updateYtdlp, type YtdlpUpdateInfo } from '../../services/updaterService';
-
-const SKETCH_RADIUS = '255px 15px 225px 15px/15px 225px 15px 255px';
+import { extractErrorMessage } from '../../utils/errors';
+import { SKETCH_RADIUS } from '../../utils/sketchStyles';
 
 type Phase = 'downloading' | 'complete' | 'error';
 
@@ -27,40 +34,71 @@ export function YtdlpUpdateModal({ ytdlpUpdate, onDone }: Props) {
   const onDoneRef = useRef(onDone);
   onDoneRef.current = onDone;
 
-  const run = async () => {
-    setPhase('downloading');
-    setProgress(0);
-    setMessage('Starting…');
-    setError(null);
+  const mountedRef = useRef(true);
+  const inFlightRef = useRef(false);
+  const unlistenRef = useRef<UnlistenFn | null>(null);
 
-    let unlisten: UnlistenFn | null = null;
+  const run = useCallback(async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+
+    let sawProgressError = false;
+    if (mountedRef.current) {
+      setPhase('downloading');
+      setProgress(0);
+      setMessage('Starting…');
+      setError(null);
+    }
+
     try {
-      unlisten = await onSetupProgress((p: SetupProgress) => {
-        if (p.name !== 'yt-dlp') return;
-        setProgress(p.progress);
-        setMessage(p.message);
+      const unlisten = await onSetupProgress((p: SetupProgress) => {
+        if (!mountedRef.current || p.name !== 'yt-dlp') return;
         if (p.status === 'error') {
+          sawProgressError = true;
           setPhase('error');
           setError(p.message);
+          return;
         }
+        if (sawProgressError) return;
+        setProgress(p.progress);
+        setMessage(p.message);
       });
 
+      if (!mountedRef.current) {
+        unlisten();
+        return;
+      }
+      unlistenRef.current?.();
+      unlistenRef.current = unlisten;
+
       await updateYtdlp();
+      if (!mountedRef.current || sawProgressError) return;
+
       setPhase('complete');
       setProgress(100);
       setMessage('yt-dlp updated successfully!');
     } catch (e) {
+      if (!mountedRef.current) return;
+      sawProgressError = true;
       setPhase('error');
-      setError(String(e));
+      setError(extractErrorMessage(e, 'Failed to update yt-dlp'));
     } finally {
-      if (unlisten) unlisten();
+      inFlightRef.current = false;
+      unlistenRef.current?.();
+      unlistenRef.current = null;
     }
-  };
-
-  // Kick off the download once on mount.
-  useEffect(() => {
-    run();
   }, []);
+
+  // Kick off the download once on mount (guarded against React StrictMode double-invoke).
+  useEffect(() => {
+    mountedRef.current = true;
+    void run();
+    return () => {
+      mountedRef.current = false;
+      unlistenRef.current?.();
+      unlistenRef.current = null;
+    };
+  }, [run]);
 
   // Auto-close 2s after a successful update.
   useEffect(() => {
@@ -87,25 +125,21 @@ export function YtdlpUpdateModal({ ytdlpUpdate, onDone }: Props) {
 
   const barColor = phase === 'error' ? '#EF4444' : phase === 'complete' ? '#10B981' : 'primary.main';
 
+  const canDismiss = phase === 'error' || phase === 'complete';
+
   return (
-    <Box
-      sx={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 1400,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        bgcolor: 'rgba(0,0,0,0.5)',
-        animation: 'ytdlpModalFade 0.2s ease',
-        '@keyframes ytdlpModalFade': { from: { opacity: 0 }, to: { opacity: 1 } },
+    <Dialog
+      open
+      disableEscapeKeyDown={!canDismiss}
+      onClose={() => {
+        if (canDismiss) onDoneRef.current();
       }}
-    >
-      <Box
-        sx={{
-          width: '90%',
-          maxWidth: 440,
-          p: 3,
+      aria-labelledby="ytdlp-update-dialog-title"
+      maxWidth="xs"
+      fullWidth
+      PaperProps={{
+        sx: {
+          p: 1,
           bgcolor: 'background.paper',
           border: '2px solid',
           borderColor: 'text.primary',
@@ -113,14 +147,20 @@ export function YtdlpUpdateModal({ ytdlpUpdate, onDone }: Props) {
           boxShadow: '6px 6px 0 0 rgba(45,45,45,0.85)',
           '.dark-mode &': { boxShadow: '6px 6px 0 0 rgba(0,0,0,0.85)' },
           transform: 'rotate(-0.5deg)',
-        }}
-      >
+        },
+      }}
+    >
+      <DialogContent sx={{ p: 2.5 }}>
         {/* Header */}
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 2 }}>
           {phase === 'complete' && <CheckCircleIcon sx={{ color: '#10B981', fontSize: 24 }} />}
           {phase === 'error' && <ErrorIcon sx={{ color: '#EF4444', fontSize: 24 }} />}
           {phase === 'downloading' && <CircularProgress size={18} sx={{ color: 'primary.main' }} />}
-          <Typography sx={{ fontFamily: 'Kalam', fontWeight: 700, fontSize: '1.3rem' }}>
+          <Typography
+            id="ytdlp-update-dialog-title"
+            component="h2"
+            sx={{ fontFamily: 'Kalam', fontWeight: 700, fontSize: '1.3rem' }}
+          >
             {phase === 'complete' ? 'yt-dlp updated' : phase === 'error' ? 'Update failed' : 'Updating yt-dlp'}
           </Typography>
         </Box>
@@ -169,11 +209,12 @@ export function YtdlpUpdateModal({ ytdlpUpdate, onDone }: Props) {
         <Box sx={{ display: 'flex', justifyContent: 'flex-end', gap: 1, mt: 2 }}>
           {phase === 'error' && (
             <>
-              <Box component="button" onClick={onDone} sx={sketchButton('#6B7280')}>
+              <Box component="button" type="button" onClick={onDone} sx={sketchButton('#6B7280')}>
                 Close
               </Box>
               <Box
                 component="button"
+                type="button"
                 className="sketch-button"
                 onClick={run}
                 sx={{ fontSize: '0.95rem', px: 2, py: 0.75 }}
@@ -183,7 +224,7 @@ export function YtdlpUpdateModal({ ytdlpUpdate, onDone }: Props) {
             </>
           )}
         </Box>
-      </Box>
-    </Box>
+      </DialogContent>
+    </Dialog>
   );
 }
